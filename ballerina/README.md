@@ -28,5 +28,9 @@ user = "workflow"
 password = "..."
 ```
 
-The engine creates its tables (`wf_*`) on first start. See the engine's design for clustering, versioning and the
+With no `[ballerina.workflow.embedded]` section the engine keeps workflows in `workflow.db` (SQLite) in the working
+directory. The engine creates its tables (`wf_*`) on first start.
+
+- Without this import, `EMBEDDED` warns and runs workflows in memory (lost on restart).
+- The deprecated `IN_MEMORY` mode runs on this engine with a throwaway database when the package is imported. See the engine's design for clustering, versioning and the
 safe upgrade of long-running workflows to a new version.

@@ -32,13 +32,16 @@ import java.util.function.BiFunction;
 // ballerina/workflow.runtime puts this class on the classpath.
 public final class EmbeddedEngines {
     private static Engine engine;
+    // The throwaway SQLite file of an ephemeral engine, deleted when it stops.
+    private static java.nio.file.Path ephemeralFile;
 
     private EmbeddedEngines() {
     }
 
     // Starts the engine once per JVM and returns a new in-process channel to it. Config keys: database (sqlite or
-    // postgres), path (SQLite file), url, user, password, poolSize, namespace, engineId. replayCheck, when given,
-    // enables the safe upgrade of pinned runs: (workflowType, history) -> null if it replays, else why not.
+    // postgres), path (SQLite file), url, user, password, poolSize, namespace, engineId, and ephemeral=true for a
+    // throwaway SQLite file (workflow's deprecated IN_MEMORY mode: nothing survives a restart). replayCheck, when
+    // given, enables the safe upgrade of pinned runs: (workflowType, history) -> null if it replays, else why not.
     public static synchronized ManagedChannel channel(Map<String, String> config,
                                                       BiFunction<String, History, String> replayCheck) {
         if (engine == null) {
@@ -52,6 +55,16 @@ public final class EmbeddedEngines {
             engine.close();
             engine = null;
         }
+        if (ephemeralFile != null) {
+            for (String suffix : new String[]{"", "-wal", "-shm"}) {
+                try {
+                    java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(ephemeralFile + suffix));
+                } catch (java.io.IOException e) {
+                    // A leftover temp file is harmless; the OS cleans its temp directory.
+                }
+            }
+            ephemeralFile = null;
+        }
     }
 
     static Engine build(Map<String, String> config, BiFunction<String, History, String> replayCheck) {
@@ -59,6 +72,15 @@ public final class EmbeddedEngines {
                 .engineId(config.getOrDefault("engineId", defaultEngineId()))
                 .namespace(config.getOrDefault("namespace", "default"));
         String database = config.getOrDefault("database", "sqlite");
+        if (Boolean.parseBoolean(config.getOrDefault("ephemeral", "false"))) {
+            try {
+                ephemeralFile = java.nio.file.Files.createTempFile("workflow-", ".db");
+            } catch (java.io.IOException e) {
+                throw new IllegalStateException("cannot create the in-memory workflow database file", e);
+            }
+            ephemeralFile.toFile().deleteOnExit();
+            return builder.sqlite(ephemeralFile.toString()).build();
+        }
         switch (database) {
             case "sqlite" -> builder.sqlite(config.getOrDefault("path", "workflow.db"));
             case "postgres" -> {
