@@ -1,0 +1,10 @@
+phase = "finish"
+
+[ballerina.workflow]
+mode = "EMBEDDED"
+taskQueue = "EMBEDDED_ROLLOUT"
+deploymentName = "rollout"
+buildId = "v2"
+
+[ballerina.workflow.embedded]
+path = "target/rollout.db"

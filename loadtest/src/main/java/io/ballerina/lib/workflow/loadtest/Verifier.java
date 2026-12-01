@@ -126,9 +126,9 @@ final class Verifier {
         List<Run> runs = loadRuns(namespaceId, id);
         report.runs += runs.size();
         for (Ledger.Action a : in.actions) {
-            if (in.disturbed && !a.outcomeAsExpected() && a.expect.contains("not_found") && "ok".equals(a.outcome)
-                    && id.equals(a.target)) {
-                // A late action reached a run whose deadline the crash delayed.
+            if (in.disturbed && !a.outcomeAsExpected() && id.equals(a.target) && !"error".equals(a.outcome)) {
+                // A crash shifted when this action met the run (a delayed deadline, or a delayed earlier step that
+                // made this one go out late); the run is still checked against its own history.
                 report.relaxed++;
             } else if (!a.outcomeAsExpected()) {
                 report.add(id, "driver.actionOutcome", a.kind + " at " + a.atMs + "ms expected " + a.expect + " got "

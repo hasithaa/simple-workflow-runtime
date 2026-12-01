@@ -16,7 +16,15 @@
  * under the License.
  */
 
+apply plugin: 'application'
+
 description = 'Embedded, Temporal API compatible workflow engine'
+
+// ./gradlew :engine:installDist, then engine/build/install/engine/bin/engine --port 7233 --sqlite workflow.db
+application {
+    mainClass = 'io.ballerina.lib.workflow.engine.EngineServer'
+    applicationDefaultJvmArgs = ['-Dorg.slf4j.simpleLogger.defaultLogLevel=info']
+}
 
 dependencies {
     // Generated Temporal API protos and gRPC service stubs.
@@ -37,6 +45,8 @@ dependencies {
     implementation "org.xerial:sqlite-jdbc:${sqliteJdbcVersion}"
     implementation "com.fasterxml.jackson.core:jackson-databind:${jacksonVersion}"
     implementation "org.slf4j:slf4j-api:${slf4jVersion}"
+    // Logging for the standalone server only; an integration brings its own.
+    runtimeOnly "org.slf4j:slf4j-simple:${slf4jVersion}"
 
     testImplementation "io.temporal:temporal-sdk:${temporalSdkVersion}"
     // WorkflowReplayer, used by the safe-upgrade replay check in tests.

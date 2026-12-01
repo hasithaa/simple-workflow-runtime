@@ -14,8 +14,8 @@ Design: [docs/design.md](docs/design.md).
 
 ## Status
 
-M1 (core loop), M2 (workflow interaction), M3 (visibility, reset, throughput), M4 (worker versioning) and M5 (load and
-verification framework) are done. Working against the real
+M1 (core loop), M2 (workflow interaction), M3 (visibility, reset, throughput), M4 (worker versioning), M5 (load and
+verification framework) and M6 (Ballerina integration) are done. Working against the real
 Temporal Java SDK 1.32 on both databases:
 
 - start with id reuse and conflict policies, request-id dedup, signal-with-start, cancel and terminate
@@ -43,7 +43,12 @@ Temporal Java SDK 1.32 on both databases:
 Throughput numbers and how to measure them: [docs/design.md](docs/design.md#9-throughput)
 (`./gradlew :engine:benchmark -Pargs="postgres 1000 3 2"`).
 
-Next (M6): the `ballerina/workflow.runtime` package and the module's `EMBEDDED` mode.
+- the `ballerina/workflow.runtime` package for `ballerina/workflow`'s `EMBEDDED` mode
+  ([ballerina/README.md](ballerina/README.md)); the module's own integration suite passes against the engine
+  (193 of 193), and a rolling update through the module moves compatible runs and keeps conflicting ones
+- the engine as a standalone server on a TCP port (`EngineServer`), for Temporal tools and test suites
+
+Next: drive the load framework through an integration's HTTP API, and wire the module's CI to run against the engine.
 
 ## Use
 

@@ -1,0 +1,7 @@
+[ballerina.workflow]
+mode = "EMBEDDED"
+taskQueue = "EMBEDDED_SMOKE"
+
+[ballerina.workflow.embedded]
+database = "sqlite"
+path = "target/embedded-smoke.db"

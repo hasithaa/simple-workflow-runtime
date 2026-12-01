@@ -279,7 +279,7 @@ behind the same interface.
 | M3 | visibility list/count/open/closed with the query subset, operator search attributes, reset, LISTEN/NOTIFY, timer leasing, benchmark harness, version-skew safety (done; module suite in `EMBEDDED` mode moved to M5) |
 | M4 | worker versioning: deployments, automatic and manual promotion, build-id routing for workflow, activity and query tasks, pinned and auto-upgrade runs, safe upgrade by replay, drainage status (done) |
 | M5 | load and verification framework (section 17) (done, embedded driving) |
-| M6 | `ballerina/workflow.runtime` package, module `EMBEDDED` mode, module test suite, performance tuning |
+| M6 | `ballerina/workflow.runtime` package, module `EMBEDDED` mode, module test suite against the engine (done; remote load driving and module CI wiring remain) |
 
 ## 16. Open decisions
 
@@ -346,3 +346,23 @@ driving (through the integration's HTTP API) follows with the Ballerina template
   current-run pointer, lost work (a waiting task with no task row) and a wrong expected result.
 - The first chaos run found an engine issue: a crashed engine's leased timers waited out a 30 s lease. The lease is
   now 3 s (an engine that takes over an expired lease still claims each timer, so none fires twice).
+
+## 18. Ballerina integration (M6, as built 2026-12-01)
+
+- **`ballerina/workflow.runtime`** (`ballerina/`) is a package with no workflow API: importing it
+  (`import ballerina/workflow.runtime as _;`) puts the engine and its JDBC drivers on the classpath. Temporal, gRPC,
+  protobuf and Jackson come with `ballerina/workflow`, slf4j with the Ballerina runtime.
+- **`EMBEDDED` mode in `ballerina/workflow`** (module branch `embedded-mode`): `[ballerina.workflow.embedded]` holds
+  the database; the module calls `io.ballerina.lib.workflow.engine.embedded.EmbeddedEngines` by class name, whose
+  signature uses only JDK, gRPC and Temporal API types, so neither side depends on the other at build time. The
+  workflow module initializes the engine itself because Ballerina does not order sibling packages' initializers.
+- **Versioning from Ballerina:** `buildId` (and `deploymentName`) turn it on. The SDK ignores the worker's default
+  behavior for a `DynamicWorkflow`, so the module's dynamic adapter reports `PINNED` itself; without that, no
+  Ballerina run would ever pin. The safe upgrade's replay check uses `WorkflowReplayer` on that adapter.
+- **Proof:**
+  - `ballerina-tests/run-smoke.sh` builds both balas into an isolated Ballerina home and runs real integrations: an
+    order workflow on SQLite, and a rolling update (v1 leaves an order waiting, v2 alone finishes it after the safe
+    upgrade moves it; with conflicting v2 code the run stays on v1 and the failure is recorded). The script checks the
+    database between the phases.
+  - The engine's optional network port (`EngineServer`, `./gradlew :engine:installDist`) let the module's own
+    integration suite run unchanged against the engine on SQLite: 193 passing, 0 failing.

@@ -1,0 +1,36 @@
+[package]
+org = "ballerina"
+name = "workflow.runtime"
+version = "0.1.0"
+authors = ["Choreo Labs"]
+keywords = ["workflow", "Type/Library", "Area/Durable Workflows", "Name/Workflow Runtime"]
+repository = "https://github.com/hasithaa/simple-workflow-runtime"
+license = ["Apache-2.0"]
+distribution = "2201.14.0"
+
+[platform.java25]
+graalvmCompatible = false
+
+# The engine; build it first with ./gradlew :engine:jar
+[[platform.java25.dependency]]
+groupId = "io.ballerina.lib"
+artifactId = "workflow-engine"
+version = "0.1.0"
+path = "../engine/build/libs/engine-0.1.0-SNAPSHOT.jar"
+
+# Temporal, gRPC, protobuf and Jackson come with ballerina/workflow, and slf4j with the Ballerina runtime;
+# these are the engine's own.
+[[platform.java25.dependency]]
+groupId = "com.zaxxer"
+artifactId = "HikariCP"
+version = "6.3.0"
+
+[[platform.java25.dependency]]
+groupId = "org.postgresql"
+artifactId = "postgresql"
+version = "42.7.7"
+
+[[platform.java25.dependency]]
+groupId = "org.xerial"
+artifactId = "sqlite-jdbc"
+version = "3.50.3.0"

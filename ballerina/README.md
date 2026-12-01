@@ -1,0 +1,32 @@
+# ballerina/workflow.runtime
+
+An embedded workflow engine for `ballerina/workflow`. With it, an integration runs its durable workflows without a
+separate workflow server: every pod of the integration runs the engine in-process, and the pods share one database
+(Postgres for several pods, SQLite for one).
+
+## Use
+
+Import the package for its engine and select the `EMBEDDED` mode:
+
+```ballerina
+import ballerina/workflow;
+import ballerina/workflow.runtime as _;
+```
+
+```toml
+[ballerina.workflow]
+mode = "EMBEDDED"
+# Optional worker versioning: each instance stays on the version that started it during a rollout,
+# and instances whose history replays on the new version move to it.
+deploymentName = "orders"
+buildId = "1.4.0"
+
+[ballerina.workflow.embedded]
+database = "postgres"            # or "sqlite" for one pod, with path = "workflow.db"
+url = "jdbc:postgresql://db:5432/workflow"
+user = "workflow"
+password = "..."
+```
+
+The engine creates its tables (`wf_*`) on first start. See the engine's design for clustering, versioning and the
+safe upgrade of long-running workflows to a new version.

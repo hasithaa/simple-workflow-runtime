@@ -121,7 +121,8 @@ final class Model {
             in.actions.add(Ledger.Action.update(partialAt, in.workflowId, partial, "rejected"));
             in.faults.add("partial");
         }
-        in.actions.add(Ledger.Action.update(decideAt, in.workflowId, decision, late ? "not_found" : "ok"));
+        // A late decision finds the run closed, or still escalating, which refuses it.
+        in.actions.add(Ledger.Action.update(decideAt, in.workflowId, decision, late ? "not_found|rejected" : "ok"));
         if (late) {
             in.faults.add("late");
         } else if (roll(rnd, plan.faults.duplicate)) {

@@ -152,6 +152,8 @@ public final class Templates {
     // Result: "APPROVED by x reminders=n", "REJECTED by x reminders=n" or "ESCALATED reminders=n".
     public static final class HumanTaskImpl implements HumanTask {
         private Decision decision;
+        // Set once the deadline passed: a decision arriving during escalation is refused, not silently dropped.
+        private boolean escalating;
 
         @Override
         public String run(ApprovalInput input) {
@@ -161,6 +163,7 @@ public final class Templates {
             while (decision == null) {
                 long remaining = deadline - Workflow.currentTimeMillis();
                 if (remaining <= 0) {
+                    escalating = true;
                     ops.escalate(input.requestId);
                     return "ESCALATED reminders=" + reminders;
                 }
@@ -187,6 +190,9 @@ public final class Templates {
             }
             if (decision != null) {
                 throw new IllegalStateException("already decided by " + decision.approver);
+            }
+            if (escalating) {
+                throw new IllegalStateException("the deadline passed; the request was escalated");
             }
         }
     }

@@ -57,6 +57,7 @@ public final class Engine implements AutoCloseable {
     private Database db;
     private EngineCore core;
     private Server server;
+    private Server networkServer;
     private ExecutorService rpcExecutor;
     private ScheduledExecutorService housekeeping;
     private PgListener listener;
@@ -106,6 +107,17 @@ public final class Engine implements AutoCloseable {
                     .addService(health.getHealthService())
                     .build()
                     .start();
+            if (config.port >= 0) {
+                // The optional network port: same services, for the Temporal CLI and UI, tools and other processes.
+                networkServer = io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forPort(config.port)
+                        .executor(rpcExecutor)
+                        .addService(new WorkflowServiceImpl(core, config.maxPollMs, "wf-engine-" + VERSION))
+                        .addService(new OperatorServiceImpl(core))
+                        .addService(health.getHealthService())
+                        .build()
+                        .start();
+                LOG.info("workflow engine {} listening on port {}", engineId, networkServer.getPort());
+            }
             core.start();
             LOG.info("workflow engine {} started on {}", engineId, db.dialect());
             return this;
@@ -138,6 +150,10 @@ public final class Engine implements AutoCloseable {
     @Override
     public synchronized void close() {
         // Interrupt handlers first: a long poll left running after shutdown could claim a task nobody receives.
+        if (networkServer != null) {
+            networkServer.shutdownNow();
+            networkServer = null;
+        }
         if (server != null) {
             server.shutdownNow();
         }
@@ -243,6 +259,7 @@ public final class Engine implements AutoCloseable {
         private long maxPollMs = 60_000;
         private boolean manageSchema = true;
         private ReplayVerifier replayVerifier;
+        private int port = -1;
 
         public Builder postgres(String jdbcUrl, String user, String password) {
             this.jdbcUrl = Objects.requireNonNull(jdbcUrl);
@@ -285,6 +302,12 @@ public final class Engine implements AutoCloseable {
 
         public Builder manageSchema(boolean manageSchema) {
             this.manageSchema = manageSchema;
+            return this;
+        }
+
+        // Also serves the API on this TCP port (0 picks a free one); off by default.
+        public Builder listen(int port) {
+            this.port = port;
             return this;
         }
 
