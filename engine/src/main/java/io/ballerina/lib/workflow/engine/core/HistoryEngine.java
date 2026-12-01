@@ -78,6 +78,7 @@ import io.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse;
 import io.temporal.api.workflowservice.v1.QueryWorkflowRequest;
 import io.temporal.api.workflowservice.v1.QueryWorkflowResponse;
 import io.temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest;
 import io.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest;
 import io.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest;
 import io.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest;
@@ -101,7 +102,8 @@ import java.util.function.Supplier;
 // Temporal execution semantics: one method per state transition, each in one transaction on one execution.
 public final class HistoryEngine {
     private static final long DEFAULT_STICKY_SCHEDULE_TO_START_MS = 5_000;
-    private static final long MAX_WAIT_STEP_MS = 1000;
+    // Long polls wake on notifications; re-reading the run is only a fallback for a lost one.
+    private static final long MAX_WAIT_STEP_MS = 10_000;
 
     private final Database db;
     private final ExecutionStore store;
@@ -111,6 +113,7 @@ public final class HistoryEngine {
     private final Commands commands;
     private final CrossExecution cross;
     private final Queries queries;
+    private final Reset reset;
 
     HistoryEngine(Database db, ExecutionStore store, Notifier notifier, Namespaces namespaces) {
         this.db = db;
@@ -121,6 +124,7 @@ public final class HistoryEngine {
         this.commands = new Commands(ops, namespaces, updates);
         this.cross = new CrossExecution(ops);
         this.queries = new Queries(db, store, notifier);
+        this.reset = new Reset(db, ops);
     }
 
     void setTimerHint(TimerHint hint) {
@@ -323,6 +327,12 @@ public final class HistoryEngine {
         }
     }
 
+    // ---------------------------------------------------------------- reset
+
+    public String reset(String namespaceId, ResetWorkflowExecutionRequest req) {
+        return reset.reset(namespaceId, resolveRunId(namespaceId, req.getWorkflowExecution()), req);
+    }
+
     // ---------------------------------------------------------------- queries
 
     public QueryWorkflowResponse query(String namespaceId, QueryWorkflowRequest req, long deadlineMs)
@@ -509,6 +519,8 @@ public final class HistoryEngine {
                             .setMeteringMetadata(req.getMeteringMetadata())));
             ms.previousStartedEventId = wt.startedEventId;
             ms.workflowTask = null;
+            // A query held while this task ran is now eligible; wake a poller of the normal queue for it.
+            m.wakeKeys.add(Notifier.queueKey(ms.namespaceId, ms.taskQueue, ExecutionStore.TASK_WORKFLOW));
             if (req.hasStickyAttributes() && !req.getStickyAttributes().getWorkerTaskQueue().getName().isEmpty()) {
                 ms.stickyQueue = req.getStickyAttributes().getWorkerTaskQueue().getName();
                 long timeout = Ops.millis(req.getStickyAttributes().getScheduleToStartTimeout());
@@ -773,8 +785,45 @@ public final class HistoryEngine {
 
     // ---------------------------------------------------------------- timers and outbox
 
+    // Whether a due timer still matters for the run's current state; most timeouts are obsolete when they fire,
+    // and those are deleted without locking the run.
+    static boolean timerRelevant(ExecutionStore.TimerRow row, MutableState ms) {
+        if (ms == null) {
+            return false;
+        }
+        if (!ms.isRunning()) {
+            return row.kind() == ExecutionStore.TIMER_CHILD_CLOSED;
+        }
+        return switch (row.kind()) {
+            case ExecutionStore.TIMER_USER -> {
+                MutableState.TimerInfo ti = ms.timers.get(row.refText());
+                yield ti != null && ti.startedEventId == row.refId();
+            }
+            case ExecutionStore.TIMER_ACTIVITY_TIMEOUT -> {
+                MutableState.ActivityInfo ai = ms.activities.get(row.refId());
+                yield ai != null && (row.attempt() == 0 || ai.attempt == row.attempt());
+            }
+            case ExecutionStore.TIMER_ACTIVITY_RETRY -> {
+                MutableState.ActivityInfo ai = ms.activities.get(row.refId());
+                yield ai != null && ai.attempt == row.attempt() && ai.startedMs == 0;
+            }
+            case ExecutionStore.TIMER_WORKFLOW_TASK_TIMEOUT -> {
+                MutableState.WorkflowTaskInfo wt = ms.workflowTask;
+                yield wt != null && wt.scheduledEventId == row.refId() && wt.attempt == row.attempt();
+            }
+            default -> true;
+        };
+    }
+
     void fireTimer(Tx tx, ExecutionStore.TimerRow row) throws SQLException {
         ExecutionStore.Loaded loaded = store.load(tx, row.namespaceId(), row.runId(), true);
+        if ((loaded == null || !loaded.state().isRunning()) && row.kind() == ExecutionStore.TIMER_CHILD_CLOSED) {
+            // The parent was reset after starting the child; the reset run keeps the child and takes the result.
+            ExecutionStore.CurrentExecution current = store.current(tx, row.namespaceId(), row.workflowId(), false);
+            if (current != null && !current.runId().equals(row.runId())) {
+                loaded = store.load(tx, row.namespaceId(), current.runId(), true);
+            }
+        }
         if (loaded == null || !loaded.state().isRunning()) {
             return;
         }
@@ -985,30 +1034,7 @@ public final class HistoryEngine {
 
     public DescribeWorkflowExecutionResponse describe(String namespaceId, WorkflowExecution execution) {
         MutableState ms = loadForRead(namespaceId, resolveRunId(namespaceId, execution));
-        WorkflowExecutionInfo.Builder info = WorkflowExecutionInfo.newBuilder()
-                .setExecution(Ops.execution(ms))
-                .setType(WorkflowType.newBuilder().setName(ms.workflowType))
-                .setStartTime(Timestamps.fromMillis(ms.startMs))
-                .setExecutionTime(Timestamps.fromMillis(ms.startMs))
-                .setStatus(WorkflowExecutionStatus.forNumber(ms.status))
-                .setHistoryLength(ms.nextEventId - 1)
-                .setTaskQueue(ms.taskQueue)
-                .setFirstRunId(ms.firstRunId)
-                .setMemo(Memo.newBuilder().putAllFields(payloadMap(ms.memo)))
-                .setSearchAttributes(SearchAttributes.newBuilder()
-                        .putAllIndexedFields(payloadMap(ms.searchAttributes)));
-        if (ms.closeMs > 0) {
-            info.setCloseTime(Timestamps.fromMillis(ms.closeMs));
-        }
-        if (ms.parentRunId != null) {
-            info.setParentNamespaceId(ms.parentNamespaceId)
-                    .setParentExecution(WorkflowExecution.newBuilder()
-                            .setWorkflowId(ms.parentWorkflowId).setRunId(ms.parentRunId));
-        }
-        if (ms.rootRunId != null) {
-            info.setRootExecution(WorkflowExecution.newBuilder()
-                    .setWorkflowId(ms.rootWorkflowId).setRunId(ms.rootRunId));
-        }
+        WorkflowExecutionInfo info = Visibility.info(ms);
         DescribeWorkflowExecutionResponse.Builder response = DescribeWorkflowExecutionResponse.newBuilder()
                 .setExecutionConfig(WorkflowExecutionConfig.newBuilder()
                         .setTaskQueue(Ops.normalQueue(ms.taskQueue))

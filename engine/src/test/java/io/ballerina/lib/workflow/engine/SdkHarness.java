@@ -25,6 +25,7 @@ import io.temporal.serviceclient.WorkflowServiceStubs;
 import io.temporal.serviceclient.WorkflowServiceStubsOptions;
 import io.temporal.worker.Worker;
 import io.temporal.worker.WorkerFactory;
+import io.temporal.worker.WorkerOptions;
 
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -49,8 +50,12 @@ final class SdkHarness implements AutoCloseable {
     }
 
     SdkHarness worker(String taskQueue, Consumer<Worker> register) {
+        return worker(taskQueue, WorkerOptions.getDefaultInstance(), register);
+    }
+
+    SdkHarness worker(String taskQueue, WorkerOptions options, Consumer<Worker> register) {
         factory = WorkerFactory.newInstance(client);
-        register.accept(factory.newWorker(taskQueue));
+        register.accept(factory.newWorker(taskQueue, options));
         factory.start();
         return this;
     }

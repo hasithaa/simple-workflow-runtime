@@ -45,7 +45,7 @@ import java.util.List;
 // event recorded before it was asked.
 final class Queries {
     private static final long DEFER_WHILE_TASK_PENDING_MS = 50;
-    private static final long MAX_WAIT_STEP_MS = 200;
+    private static final long MAX_WAIT_STEP_MS = 5000;
 
     private final Database db;
     private final ExecutionStore store;
@@ -67,7 +67,7 @@ final class Queries {
             store.insertTask(tx, ms.namespaceId, ms.taskQueue, ExecutionStore.TASK_QUERY, ms.workflowId, ms.runId,
                     queryId, 0, null, 0);
             String queueKey = Notifier.queueKey(ms.namespaceId, ms.taskQueue, ExecutionStore.TASK_WORKFLOW);
-            tx.afterCommit(() -> notifier.signal(queueKey));
+            tx.publish(queueKey);
             return queryId;
         });
         String key = queryKey(id);
@@ -117,7 +117,7 @@ final class Queries {
             store.setQueryState(tx, id, ExecutionStore.QUERY_PENDING, ExecutionStore.QUERY_FAILED,
                     Failure.newBuilder().setMessage("workflow execution not found").build().toByteArray());
             String key = queryKey(id);
-            tx.afterCommit(() -> notifier.signal(key));
+            tx.publish(key);
             return null;
         }
         MutableState ms = loaded.state();
@@ -164,7 +164,7 @@ final class Queries {
             boolean changed = store.setQueryState(tx, token.scheduledEventId(), ExecutionStore.QUERY_DISPATCHED,
                     answered ? ExecutionStore.QUERY_ANSWERED : ExecutionStore.QUERY_FAILED, result);
             String key = queryKey(token.scheduledEventId());
-            tx.afterCommit(() -> notifier.signal(key));
+            tx.publish(key);
             return changed;
         });
         if (!updated) {

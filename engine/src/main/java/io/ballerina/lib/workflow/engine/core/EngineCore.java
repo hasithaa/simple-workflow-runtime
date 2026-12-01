@@ -26,18 +26,35 @@ public final class EngineCore implements AutoCloseable {
     private final HistoryEngine history;
     private final Matching matching;
     private final TimerProcessor timers;
+    private final SearchAttributeIndex searchAttributes;
+    private final Notifier notifier;
+    private final Visibility visibility;
 
     public EngineCore(Database db, String engineId) {
         ExecutionStore store = new ExecutionStore();
         Notifier notifier = new Notifier();
+        this.notifier = notifier;
         this.namespaces = new Namespaces(db);
         this.history = new HistoryEngine(db, store, notifier, namespaces);
         this.matching = new Matching(db, store, history, notifier);
         this.timers = new TimerProcessor(db, store, history, engineId);
+        this.searchAttributes = new SearchAttributeIndex(db);
+        this.visibility = new Visibility(db, searchAttributes);
     }
 
     public void start() {
         timers.start();
+    }
+
+    // A wake-up key published by a committed transaction, from this engine or, through Postgres, another one.
+    public void onPublished(String key) {
+        if (Notifier.TIMERS_KEY.equals(key)) {
+            timers.timerAdded(0);
+        } else if (Notifier.isQueueKey(key)) {
+            notifier.signalOne(key);
+        } else {
+            notifier.signal(key);
+        }
     }
 
     public Namespaces namespaces() {
@@ -46,6 +63,14 @@ public final class EngineCore implements AutoCloseable {
 
     public HistoryEngine history() {
         return history;
+    }
+
+    public SearchAttributeIndex searchAttributes() {
+        return searchAttributes;
+    }
+
+    public Visibility visibility() {
+        return visibility;
     }
 
     public Matching matching() {

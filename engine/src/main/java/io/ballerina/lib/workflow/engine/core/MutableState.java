@@ -28,7 +28,7 @@ import java.util.Map;
 import java.util.TreeMap;
 
 // Per-run state the history does not carry; stored as JSON on the execution row.
-public final class MutableState {
+public final class MutableState extends Extensible {
     public String namespaceId;
     public String namespaceName;
     public String workflowId;
@@ -79,7 +79,7 @@ public final class MutableState {
         return workflowTask != null && workflowTask.startedEventId != 0;
     }
 
-    public static final class WorkflowTaskInfo {
+    public static final class WorkflowTaskInfo extends Extensible {
         public long scheduledEventId;
         public long startedEventId;
         public int attempt = 1;
@@ -90,7 +90,7 @@ public final class MutableState {
         public String requestId;
     }
 
-    public static final class ActivityInfo {
+    public static final class ActivityInfo extends Extensible {
         public long scheduledEventId;
         public String activityId;
         public String activityType;
@@ -119,7 +119,7 @@ public final class MutableState {
         public byte[] scheduledAttributes;
     }
 
-    public static final class ChildInfo {
+    public static final class ChildInfo extends Extensible {
         public long initiatedEventId;
         // 0 until the child starts; -1 while the started event is buffered.
         public long startedEventId;
@@ -134,14 +134,14 @@ public final class MutableState {
     }
 
     // A signal or cancel request this workflow sent to another workflow.
-    public static final class ExternalInfo {
+    public static final class ExternalInfo extends Extensible {
         public long initiatedEventId;
         public String namespaceId;
         public String namespaceName;
         public byte[] attributes;
     }
 
-    public static final class UpdateInfo {
+    public static final class UpdateInfo extends Extensible {
         public static final int REQUESTED = 1;
         public static final int SENT = 2;
         public static final int ACCEPTED = 3;
@@ -156,7 +156,7 @@ public final class MutableState {
         public byte[] outcome;
     }
 
-    public static final class TimerInfo {
+    public static final class TimerInfo extends Extensible {
         public String timerId;
         public long startedEventId;
         public long fireMs;

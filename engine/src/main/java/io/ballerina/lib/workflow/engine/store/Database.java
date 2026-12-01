@@ -29,6 +29,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.concurrent.ThreadLocalRandom;
@@ -38,11 +40,15 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class Database implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(Database.class);
     private static final int MAX_TX_ATTEMPTS = 8;
+    public static final String NOTIFY_CHANNEL = "wf_engine";
+    // pg_notify payloads are limited to 8000 bytes.
+    private static final int MAX_NOTIFY_PAYLOAD = 7000;
 
     private final HikariDataSource dataSource;
     private final Dialect dialect;
     // SQLite has one writer per file; queue writers in the JVM instead of spinning on SQLITE_BUSY.
     private final ReentrantLock writeLock;
+    private volatile java.util.function.Consumer<String> publishListener = key -> { };
 
     private Database(HikariDataSource dataSource, Dialect dialect) {
         this.dataSource = dataSource;
@@ -79,6 +85,15 @@ public final class Database implements AutoCloseable {
         return new Database(new HikariDataSource(config), Dialect.SQLITE);
     }
 
+    public void setPublishListener(java.util.function.Consumer<String> listener) {
+        this.publishListener = listener;
+    }
+
+    // A connection for the notification listener; it is held for the engine's lifetime.
+    public Connection listenerConnection() throws SQLException {
+        return dataSource.getConnection();
+    }
+
     public Dialect dialect() {
         return dialect;
     }
@@ -103,6 +118,36 @@ public final class Database implements AutoCloseable {
         });
     }
 
+    // Refuses a schema written for a newer engine; with manageSchema, records this engine's level on a new database.
+    public void checkSchema(int engineLevel, boolean manage) {
+        inTx(tx -> {
+            if (manage) {
+                String insert = "INSERT INTO wf_schema_version (id, version, min_engine) VALUES (1, ?, ?)"
+                        + " ON CONFLICT DO NOTHING";
+                try (PreparedStatement ps = tx.connection().prepareStatement(insert)) {
+                    ps.setInt(1, engineLevel);
+                    ps.setInt(2, engineLevel);
+                    ps.executeUpdate();
+                }
+            }
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT version, min_engine FROM wf_schema_version WHERE id = 1");
+                 ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    throw new IllegalStateException("the workflow schema is not installed; enable schema management"
+                            + " or install it");
+                }
+                int version = rs.getInt(1);
+                int minEngine = rs.getInt(2);
+                if (minEngine > engineLevel) {
+                    throw new IllegalStateException("the workflow schema (level " + version + ") needs engine level "
+                            + minEngine + " or later; this engine is level " + engineLevel);
+                }
+            }
+            return null;
+        });
+    }
+
     // Runs fn in one transaction, retrying on CAS conflicts and retryable database errors.
     public <T> T inTx(TxFunction<T> fn) {
         for (int attempt = 1; ; attempt++) {
@@ -118,6 +163,9 @@ public final class Database implements AutoCloseable {
                 T result;
                 try {
                     result = fn.apply(tx);
+                    if (dialect == Dialect.POSTGRES) {
+                        notifyCluster(conn, tx.publishedKeys());
+                    }
                     conn.commit();
                 } catch (Throwable t) {
                     rollbackQuietly(conn);
@@ -131,6 +179,10 @@ public final class Database implements AutoCloseable {
                 }
                 for (Runnable action : tx.afterCommitActions()) {
                     runQuietly(action);
+                }
+                java.util.function.Consumer<String> listener = publishListener;
+                for (String key : tx.publishedKeys()) {
+                    runQuietly(() -> listener.accept(key));
                 }
                 return result;
             } catch (ConflictException e) {
@@ -162,6 +214,29 @@ public final class Database implements AutoCloseable {
     @Override
     public void close() {
         dataSource.close();
+    }
+
+    // Sent inside the transaction: Postgres delivers the notification only if it commits.
+    private static void notifyCluster(Connection conn, java.util.Set<String> keys) throws SQLException {
+        if (keys.isEmpty()) {
+            return;
+        }
+        StringBuilder payload = new StringBuilder();
+        try (PreparedStatement ps = conn.prepareStatement("SELECT pg_notify('" + NOTIFY_CHANNEL + "', ?)")) {
+            for (String key : keys) {
+                if (payload.length() > 0 && payload.length() + key.length() + 1 > MAX_NOTIFY_PAYLOAD) {
+                    ps.setString(1, payload.toString());
+                    ps.execute();
+                    payload.setLength(0);
+                }
+                if (payload.length() > 0) {
+                    payload.append('\n');
+                }
+                payload.append(key);
+            }
+            ps.setString(1, payload.toString());
+            ps.execute();
+        }
     }
 
     private static void backoff(int attempt) {

@@ -14,8 +14,12 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
+-- version: the schema level; min_engine: the lowest engine schema level that may read and write it.
+-- Migrations are additive, so engines of the previous level keep working during a rolling deployment.
 CREATE TABLE IF NOT EXISTS wf_schema_version (
-    version INT NOT NULL
+    id         INT PRIMARY KEY,
+    version    INT NOT NULL,
+    min_engine INT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS wf_namespaces (
@@ -41,6 +45,9 @@ CREATE TABLE IF NOT EXISTS wf_executions (
     PRIMARY KEY (namespace_id, run_id)
 );
 CREATE INDEX IF NOT EXISTS wf_executions_by_workflow ON wf_executions (namespace_id, workflow_id);
+CREATE INDEX IF NOT EXISTS wf_executions_by_start ON wf_executions (namespace_id, start_ms, run_id);
+CREATE INDEX IF NOT EXISTS wf_executions_by_status ON wf_executions (namespace_id, status, start_ms);
+CREATE INDEX IF NOT EXISTS wf_executions_by_type ON wf_executions (namespace_id, workflow_type, start_ms);
 
 CREATE TABLE IF NOT EXISTS wf_current_executions (
     namespace_id TEXT NOT NULL,
@@ -83,7 +90,9 @@ CREATE TABLE IF NOT EXISTS wf_timers (
     ref_id       BIGINT NOT NULL,
     ref_text     TEXT,
     attempt      INT NOT NULL,
-    due_ms       BIGINT NOT NULL
+    due_ms       BIGINT NOT NULL,
+    -- An engine leases a batch of due timers; a crashed engine's lease expires and another engine takes them.
+    lease_ms     BIGINT
 );
 CREATE INDEX IF NOT EXISTS wf_timers_due ON wf_timers (due_ms, id);
 
@@ -96,6 +105,25 @@ CREATE TABLE IF NOT EXISTS wf_queries (
     result       BYTEA,
     created_ms   BIGINT NOT NULL
 );
+
+-- Custom search attributes: registered names and types, and one row per run, name and value (several for lists).
+CREATE TABLE IF NOT EXISTS wf_search_attribute_defs (
+    namespace_id TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    type         INT NOT NULL,
+    PRIMARY KEY (namespace_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS wf_search_attributes (
+    namespace_id TEXT NOT NULL,
+    run_id       TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    kw           TEXT,
+    num          DOUBLE PRECISION
+);
+CREATE INDEX IF NOT EXISTS wf_search_attributes_by_run ON wf_search_attributes (namespace_id, run_id);
+CREATE INDEX IF NOT EXISTS wf_search_attributes_by_kw ON wf_search_attributes (namespace_id, name, kw);
+CREATE INDEX IF NOT EXISTS wf_search_attributes_by_num ON wf_search_attributes (namespace_id, name, num);
 
 CREATE TABLE IF NOT EXISTS wf_engine_lock (
     id           INT PRIMARY KEY,

@@ -81,7 +81,20 @@ import io.temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest;
 import io.temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse;
 import io.temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest;
 import io.temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse;
+import io.temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest;
+import io.temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse;
+import io.temporal.api.workflowservice.v1.ListClosedWorkflowExecutionsRequest;
+import io.temporal.api.workflowservice.v1.ListClosedWorkflowExecutionsResponse;
+import io.temporal.api.workflowservice.v1.ListOpenWorkflowExecutionsRequest;
+import io.temporal.api.workflowservice.v1.ListOpenWorkflowExecutionsResponse;
+import io.temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest;
+import io.temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse;
+import io.temporal.api.workflowservice.v1.ScanWorkflowExecutionsRequest;
+import io.temporal.api.workflowservice.v1.ScanWorkflowExecutionsResponse;
+import io.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse;
 import io.temporal.api.workflowservice.v1.WorkflowServiceGrpc;
+import io.ballerina.lib.workflow.engine.core.Visibility;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -326,6 +339,72 @@ public final class WorkflowServiceImpl extends WorkflowServiceGrpc.WorkflowServi
                 pollDeadline()));
     }
 
+    @Override
+    public void resetWorkflowExecution(ResetWorkflowExecutionRequest request,
+                                       StreamObserver<ResetWorkflowExecutionResponse> observer) {
+        handle(observer, () -> ResetWorkflowExecutionResponse.newBuilder()
+                .setRunId(core.history().reset(namespaceId(request.getNamespace()), request))
+                .build());
+    }
+
+    @Override
+    public void listWorkflowExecutions(ListWorkflowExecutionsRequest request,
+                                       StreamObserver<ListWorkflowExecutionsResponse> observer) {
+        handle(observer, () -> {
+            Visibility.Page page = core.visibility().list(namespaceId(request.getNamespace()), request.getQuery(),
+                    request.getPageSize(), request.getNextPageToken());
+            return ListWorkflowExecutionsResponse.newBuilder()
+                    .addAllExecutions(page.executions())
+                    .setNextPageToken(page.nextPageToken())
+                    .build();
+        });
+    }
+
+    @Override
+    public void scanWorkflowExecutions(ScanWorkflowExecutionsRequest request,
+                                       StreamObserver<ScanWorkflowExecutionsResponse> observer) {
+        handle(observer, () -> {
+            Visibility.Page page = core.visibility().list(namespaceId(request.getNamespace()), request.getQuery(),
+                    request.getPageSize(), request.getNextPageToken());
+            return ScanWorkflowExecutionsResponse.newBuilder()
+                    .addAllExecutions(page.executions())
+                    .setNextPageToken(page.nextPageToken())
+                    .build();
+        });
+    }
+
+    @Override
+    public void countWorkflowExecutions(CountWorkflowExecutionsRequest request,
+                                        StreamObserver<CountWorkflowExecutionsResponse> observer) {
+        handle(observer, () -> CountWorkflowExecutionsResponse.newBuilder()
+                .setCount(core.visibility().count(namespaceId(request.getNamespace()), request.getQuery()))
+                .build());
+    }
+
+    @Override
+    public void listOpenWorkflowExecutions(ListOpenWorkflowExecutionsRequest request,
+                                           StreamObserver<ListOpenWorkflowExecutionsResponse> observer) {
+        handle(observer, () -> {
+            Visibility.Page page = core.visibility().listOpen(namespaceId(request.getNamespace()), request);
+            return ListOpenWorkflowExecutionsResponse.newBuilder()
+                    .addAllExecutions(page.executions())
+                    .setNextPageToken(page.nextPageToken())
+                    .build();
+        });
+    }
+
+    @Override
+    public void listClosedWorkflowExecutions(ListClosedWorkflowExecutionsRequest request,
+                                             StreamObserver<ListClosedWorkflowExecutionsResponse> observer) {
+        handle(observer, () -> {
+            Visibility.Page page = core.visibility().listClosed(namespaceId(request.getNamespace()), request);
+            return ListClosedWorkflowExecutionsResponse.newBuilder()
+                    .addAllExecutions(page.executions())
+                    .setNextPageToken(page.nextPageToken())
+                    .build();
+        });
+    }
+
     private Namespaces.Namespace namespace(String name) {
         if (name.isEmpty()) {
             throw Errors.invalidArgument("namespace is required");
@@ -347,7 +426,7 @@ public final class WorkflowServiceImpl extends WorkflowServiceGrpc.WorkflowServi
         return limit;
     }
 
-    private static <T> void handle(StreamObserver<T> observer, Call<T> call) {
+    static <T> void handle(StreamObserver<T> observer, Call<T> call) {
         T response;
         try {
             response = call.run();
@@ -372,7 +451,7 @@ public final class WorkflowServiceImpl extends WorkflowServiceGrpc.WorkflowServi
     }
 
     @FunctionalInterface
-    private interface Call<T> {
+    interface Call<T> {
         T run() throws InterruptedException;
     }
 }

@@ -34,6 +34,7 @@ final class Mutation {
     final Set<String> wakeKeys = new LinkedHashSet<>();
     final long nowMs = System.currentTimeMillis();
     boolean closed;
+    boolean searchAttributesChanged;
     long earliestTimerMs = Long.MAX_VALUE;
 
     Mutation(Tx tx, MutableState ms) {

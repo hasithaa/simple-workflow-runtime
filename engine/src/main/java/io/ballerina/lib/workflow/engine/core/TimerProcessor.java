@@ -22,7 +22,12 @@ import io.ballerina.lib.workflow.engine.store.Database;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -32,6 +37,8 @@ final class TimerProcessor implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(TimerProcessor.class);
     private static final int BATCH = 100;
     private static final long IDLE_POLL_MS = 1000;
+    // A leased batch not processed within this time (the engine died) becomes due again for other engines.
+    private static final long LEASE_MS = 30_000;
 
     private final Database db;
     private final ExecutionStore store;
@@ -71,18 +78,38 @@ final class TimerProcessor implements AutoCloseable {
     private void run() {
         while (running) {
             try {
-                List<Long> due = db.read(tx -> store.dueTimerIds(tx, BATCH));
-                for (Long id : due) {
+                List<ExecutionStore.TimerRow> due = db.inTx(tx -> store.leaseDueTimers(tx, BATCH, LEASE_MS));
+                if (due.isEmpty()) {
+                    long next = db.read(store::millisToNextTimer);
+                    sleep(next < 0 ? IDLE_POLL_MS : Math.min(next, IDLE_POLL_MS));
+                    continue;
+                }
+                List<Long> staleIds = new ArrayList<>();
+                List<ExecutionStore.TimerRow> live = new ArrayList<>();
+                Map<String, List<ExecutionStore.TimerRow>> byNamespace = new HashMap<>();
+                due.forEach(r -> byNamespace.computeIfAbsent(r.namespaceId(), k -> new ArrayList<>()).add(r));
+                for (Map.Entry<String, List<ExecutionStore.TimerRow>> e : byNamespace.entrySet()) {
+                    Set<String> runs = new HashSet<>();
+                    e.getValue().forEach(r -> runs.add(r.runId()));
+                    Map<String, MutableState> states = db.read(tx -> store.loadStates(tx, e.getKey(), runs));
+                    for (ExecutionStore.TimerRow r : e.getValue()) {
+                        if (HistoryEngine.timerRelevant(r, states.get(r.runId()))) {
+                            live.add(r);
+                        } else {
+                            staleIds.add(r.id());
+                        }
+                    }
+                }
+                db.inTx(tx -> {
+                    store.deleteTimers(tx, staleIds);
+                    return null;
+                });
+                for (ExecutionStore.TimerRow r : live) {
                     if (!running) {
                         return;
                     }
-                    fire(id);
+                    fire(r.id());
                 }
-                if (due.size() == BATCH) {
-                    continue;
-                }
-                long next = db.read(store::millisToNextTimer);
-                sleep(next < 0 ? IDLE_POLL_MS : Math.min(next, IDLE_POLL_MS));
             } catch (InterruptedException e) {
                 return;
             } catch (RuntimeException e) {

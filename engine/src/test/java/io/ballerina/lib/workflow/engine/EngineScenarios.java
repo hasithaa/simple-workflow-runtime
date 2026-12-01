@@ -23,7 +23,17 @@ import io.temporal.api.enums.v1.EventType;
 import io.temporal.api.enums.v1.WorkflowExecutionStatus;
 import io.temporal.api.history.v1.HistoryEvent;
 import io.temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest;
+import io.temporal.api.enums.v1.IndexedValueType;
 import io.temporal.api.enums.v1.TaskQueueKind;
+import io.temporal.api.enums.v1.WorkflowTaskFailedCause;
+import io.temporal.api.operatorservice.v1.AddSearchAttributesRequest;
+import io.temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest;
+import io.temporal.api.workflowservice.v1.ListClosedWorkflowExecutionsRequest;
+import io.temporal.api.workflowservice.v1.ListOpenWorkflowExecutionsRequest;
+import io.temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest;
+import io.temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse;
+import io.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest;
+import io.temporal.common.SearchAttributeKey;
 import io.temporal.client.WorkflowClient;
 import io.temporal.client.WorkflowExecutionAlreadyStarted;
 import io.temporal.client.WorkflowFailedException;
@@ -81,7 +91,8 @@ abstract class EngineScenarios {
         worker.registerWorkflowImplementationTypes(TestWorkflows.GreeterImpl.class, TestWorkflows.FanOutImpl.class,
                 InteractionWorkflows.ApprovalImpl.class, InteractionWorkflows.ParentImpl.class,
                 InteractionWorkflows.SleeperImpl.class, InteractionWorkflows.CountdownImpl.class,
-                InteractionWorkflows.NotifierImpl.class, InteractionWorkflows.StepsImpl.class);
+                InteractionWorkflows.NotifierImpl.class, InteractionWorkflows.StepsImpl.class,
+                InteractionWorkflows.TaggedImpl.class);
         worker.registerActivitiesImplementations(new TestWorkflows.GreetingsImpl());
     }
 
@@ -291,6 +302,171 @@ abstract class EngineScenarios {
                 .anyMatch(e -> e.getWorkflowTaskScheduledEventAttributes().getTaskQueue().getKind()
                         == TaskQueueKind.TASK_QUEUE_KIND_STICKY);
         assertTrue(sticky, "no workflow task went to the sticky queue");
+    }
+
+    static final SearchAttributeKey<String> KIND = SearchAttributeKey.forKeyword("WorkflowKind");
+
+    private void registerSearchAttributes() {
+        io.grpc.ManagedChannel channel = engine.newChannel();
+        try {
+            io.temporal.api.operatorservice.v1.OperatorServiceGrpc.newBlockingStub(channel)
+                    .addSearchAttributes(AddSearchAttributesRequest.newBuilder()
+                            .setNamespace("default")
+                            .putSearchAttributes("WorkflowKind", IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD)
+                            .putSearchAttributes("Stage", IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD)
+                            .build());
+        } finally {
+            channel.shutdownNow();
+        }
+    }
+
+    private long count(String query) {
+        return sdk.stubs.blockingStub().countWorkflowExecutions(CountWorkflowExecutionsRequest.newBuilder()
+                .setNamespace("default").setQuery("TaskQueue = '" + taskQueue + "' AND (" + query + ")").build())
+                .getCount();
+    }
+
+    private ListWorkflowExecutionsResponse list(String query, int pageSize, com.google.protobuf.ByteString token) {
+        return sdk.stubs.blockingStub().listWorkflowExecutions(ListWorkflowExecutionsRequest.newBuilder()
+                .setNamespace("default").setQuery(query).setPageSize(pageSize).setNextPageToken(token).build());
+    }
+
+    @Test
+    void listsAndCountsWithQueries() {
+        registerSearchAttributes();
+        java.time.Instant before = java.time.Instant.now().minusSeconds(1);
+        List<String> ids = new java.util.ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            String id = newId();
+            ids.add(id);
+            WorkflowOptions.Builder options = WorkflowOptions.newBuilder().setTaskQueue(taskQueue).setWorkflowId(id);
+            if (i < 3) {
+                options.setTypedSearchAttributes(io.temporal.common.SearchAttributes.newBuilder()
+                        .set(KIND, i == 0 ? "Agent" : "Workflow").build());
+            }
+            InteractionWorkflows.Tagged stub = sdk.client.newWorkflowStub(InteractionWorkflows.Tagged.class,
+                    options.build());
+            WorkflowClient.start(stub::run);
+        }
+        InteractionWorkflows.Tagged first = sdk.client.newWorkflowStub(InteractionWorkflows.Tagged.class, ids.get(0));
+        first.finish();
+        WorkflowStub.fromTyped(first).getResult(String.class);
+        awaitCount("Stage = 'started'", 4);
+
+        assertEquals(5, count("WorkflowType = 'Tagged'"));
+        assertEquals(2, count("WorkflowKind STARTS_WITH 'W'"));
+        assertEquals(2, count("WorkflowKind IS NULL"));
+        assertEquals(3, count("WorkflowKind IN ('Agent', 'Workflow')"));
+        assertEquals(4, count("ExecutionStatus = 'Running'"));
+        assertEquals(1, count("ExecutionStatus = \"Completed\" AND Stage = 'done'"));
+        assertEquals(1, count("(WorkflowKind = 'Agent' OR WorkflowKind IS NULL) AND CloseTime IS NOT NULL"));
+        assertEquals(5, count("StartTime >= '" + before + "'"));
+        assertEquals(0, count("StartTime < '" + before + "'"));
+        assertEquals(1, count("WorkflowId = '" + ids.get(2) + "'"));
+        assertThrows(io.grpc.StatusRuntimeException.class, () -> count("Unknown = 'x'"));
+
+        // Newest first, two per page.
+        String query = "TaskQueue = '" + taskQueue + "'";
+        List<String> paged = new java.util.ArrayList<>();
+        com.google.protobuf.ByteString token = com.google.protobuf.ByteString.EMPTY;
+        int pages = 0;
+        do {
+            ListWorkflowExecutionsResponse page = list(query, 2, token);
+            page.getExecutionsList().forEach(e -> paged.add(e.getExecution().getWorkflowId()));
+            token = page.getNextPageToken();
+            pages++;
+        } while (!token.isEmpty());
+        assertEquals(3, pages);
+        assertEquals(new java.util.HashSet<>(ids), new java.util.HashSet<>(paged));
+        assertEquals(5, paged.size());
+        List<String> ascending = list(query + " ORDER BY StartTime ASC", 10, com.google.protobuf.ByteString.EMPTY)
+                .getExecutionsList().stream().map(e -> e.getExecution().getWorkflowId()).toList();
+        assertEquals(ids.get(0), ascending.get(0));
+
+        long open = sdk.stubs.blockingStub().listOpenWorkflowExecutions(ListOpenWorkflowExecutionsRequest.newBuilder()
+                .setNamespace("default").setMaximumPageSize(100)
+                .setTypeFilter(io.temporal.api.filter.v1.WorkflowTypeFilter.newBuilder().setName("Tagged")).build())
+                .getExecutionsList().stream().filter(e -> ids.contains(e.getExecution().getWorkflowId())).count();
+        assertEquals(4, open);
+        long closed = sdk.stubs.blockingStub().listClosedWorkflowExecutions(ListClosedWorkflowExecutionsRequest
+                        .newBuilder().setNamespace("default").setMaximumPageSize(100)
+                        .setExecutionFilter(io.temporal.api.filter.v1.WorkflowExecutionFilter.newBuilder()
+                                .setWorkflowId(ids.get(0))).build())
+                .getExecutionsCount();
+        assertEquals(1, closed);
+        for (String id : ids.subList(1, ids.size())) {
+            sdk.client.newWorkflowStub(InteractionWorkflows.Tagged.class, id).finish();
+        }
+    }
+
+    private void awaitCount(String query, long expected) {
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (count(query) != expected && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        assertEquals(expected, count(query));
+    }
+
+    private long firstCompletedTaskEventId(String workflowId) {
+        return history(workflowId).stream()
+                .filter(e -> e.getEventType() == EventType.EVENT_TYPE_WORKFLOW_TASK_COMPLETED)
+                .findFirst().orElseThrow().getEventId();
+    }
+
+    private String reset(String workflowId, long finishEventId) {
+        return sdk.stubs.blockingStub().resetWorkflowExecution(ResetWorkflowExecutionRequest.newBuilder()
+                .setNamespace("default")
+                .setWorkflowExecution(WorkflowExecution.newBuilder().setWorkflowId(workflowId))
+                .setReason("test reset")
+                .setWorkflowTaskFinishEventId(finishEventId)
+                .setRequestId(java.util.UUID.randomUUID().toString())
+                .build()).getRunId();
+    }
+
+    @Test
+    void resetsRunningWorkflowAndReappliesSignals() {
+        String id = newId();
+        InteractionWorkflows.Approval stub = newStub(InteractionWorkflows.Approval.class, id);
+        WorkflowExecution base = WorkflowClient.start(stub::collect);
+        stub.approve("ann");
+        stub.approve("bob");
+        assertEquals(List.of("ann", "bob"), stub.approvals());
+
+        String newRun = reset(id, firstCompletedTaskEventId(id));
+        assertTrue(!newRun.equals(base.getRunId()));
+        assertEquals(WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TERMINATED,
+                describeRun(id, base.getRunId()).getStatus());
+        InteractionWorkflows.Approval current = sdk.client.newWorkflowStub(InteractionWorkflows.Approval.class, id);
+        assertEquals(List.of("ann", "bob"), current.approvals());
+        current.approve("done");
+        assertEquals(List.of("ann", "bob", "done"), sdk.client.newUntypedWorkflowStub(id).getResult(List.class));
+        assertEquals(newRun, describe(id).getExecution().getRunId());
+    }
+
+    @Test
+    void resetsCompletedWorkflowAndRerunsPendingWork() {
+        String id = newId();
+        assertEquals("Hello Ann (attempt 1)", newStub(TestWorkflows.Greeter.class, id).greet("Ann"));
+        String newRun = reset(id, firstCompletedTaskEventId(id));
+        assertEquals("Hello Ann (attempt 1)", sdk.client.newUntypedWorkflowStub(id).getResult(String.class));
+        List<HistoryEvent> events = history(id);
+        assertEquals(newRun, describe(id).getExecution().getRunId());
+        assertTrue(events.stream().anyMatch(e -> e.getEventType() == EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED
+                && e.getWorkflowTaskFailedEventAttributes().getCause()
+                == WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW));
+        assertEquals(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, events.get(events.size() - 1).getEventType());
+    }
+
+    protected io.temporal.api.workflow.v1.WorkflowExecutionInfo describeRun(String workflowId, String runId) {
+        return sdk.stubs.blockingStub().describeWorkflowExecution(DescribeWorkflowExecutionRequest.newBuilder()
+                .setNamespace("default")
+                .setExecution(WorkflowExecution.newBuilder().setWorkflowId(workflowId).setRunId(runId))
+                .build()).getWorkflowExecutionInfo();
     }
 
     protected List<HistoryEvent> history(String workflowId) {

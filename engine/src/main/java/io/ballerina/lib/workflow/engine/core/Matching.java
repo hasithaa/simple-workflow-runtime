@@ -28,7 +28,9 @@ import java.util.function.BooleanSupplier;
 public final class Matching {
     private static final int STALE_ROWS_PER_TX = 32;
     private static final long MIN_POLL_MS = 25;
-    private static final long MAX_POLL_MS = 1000;
+    // Wake-ups arrive in-process (SQLite, one engine) or by LISTEN/NOTIFY (Postgres), so the database poll is only a
+    // fallback: for a lost notification and for tasks delayed into the future (retry backoff, start delay).
+    private static final long MAX_POLL_MS = 5000;
 
     private final Database db;
     private final ExecutionStore store;
@@ -52,7 +54,6 @@ public final class Matching {
             if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
                 throw new InterruptedException("poll cancelled");
             }
-            long seen = notifier.version(key);
             // Query tasks share the workflow task queue: the SDK answers them through the same poller.
             Object claimed = db.inTx(tx -> {
                 for (int i = 0; i < STALE_ROWS_PER_TX; i++) {
@@ -69,6 +70,9 @@ public final class Matching {
                 }
                 return null;
             });
+            if (claimed != null) {
+                notifier.signalOne(key);
+            }
             if (claimed instanceof PollWorkflowTaskQueueResponse query) {
                 return query;
             }
@@ -79,7 +83,7 @@ public final class Matching {
             if (remaining <= 0) {
                 return PollWorkflowTaskQueueResponse.getDefaultInstance();
             }
-            notifier.await(key, seen, Math.min(remaining, wait));
+            notifier.awaitOne(key, Math.min(remaining, wait));
             wait = Math.min(MAX_POLL_MS, wait * 2);
         }
     }
@@ -93,7 +97,6 @@ public final class Matching {
             if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
                 throw new InterruptedException("poll cancelled");
             }
-            long seen = notifier.version(key);
             PollActivityTaskQueueResponse response = db.inTx(tx -> {
                 for (int i = 0; i < STALE_ROWS_PER_TX; i++) {
                     ExecutionStore.TaskRow row = store.claimTask(tx, namespaceId, taskQueue,
@@ -110,13 +113,14 @@ public final class Matching {
                 return null;
             });
             if (response != null) {
+                notifier.signalOne(key);
                 return response;
             }
             long remaining = deadlineMs - System.currentTimeMillis();
             if (remaining <= 0) {
                 return PollActivityTaskQueueResponse.getDefaultInstance();
             }
-            notifier.await(key, seen, Math.min(remaining, wait));
+            notifier.awaitOne(key, Math.min(remaining, wait));
             wait = Math.min(MAX_POLL_MS, wait * 2);
         }
     }

@@ -66,3 +66,13 @@ test {
         showStandardStreams = System.getenv('SWR_TEST_LOGS') != null
     }
 }
+
+// ./gradlew :engine:benchmark -Pargs="postgres 500 3 2"  (database, workflows, activities each, engines)
+tasks.register('benchmark', JavaExec) {
+    group = 'verification'
+    description = 'Measures workflow throughput against SQLite or Postgres.'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.ballerina.lib.workflow.engine.Benchmark'
+    args = (project.findProperty('args') ?: 'sqlite 200 3 1').toString().split(' ').toList()
+    systemProperty 'org.slf4j.simpleLogger.defaultLogLevel', 'warn'
+}

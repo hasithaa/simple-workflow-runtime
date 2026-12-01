@@ -139,38 +139,60 @@ stall. Long-running human-task workflows make this the common case, not an edge 
 
 A version is `DRAINED` when no open execution is pinned to it, so operators know when an old deployment can go.
 
-## 8. Multi-tenancy
+## 8. Scope: one integration, several versions
 
-- **Tenant = namespace.** Every table, index, query and cache key starts with `namespace_id`. No code path reads
-  across namespaces.
-- **Task queues and workers are per namespace.** A worker polls `(namespace, task_queue, build_id)`. Two
-  integrations can share a database and even a task-queue name without seeing each other's work.
-- **Isolation tiers:** shared schema (default), schema per namespace, or database per namespace. A namespace maps to a
-  datasource, and the store code is the same in all three.
-- **Quotas per namespace:** RPS, open executions, history size/event count, task backlog. Over the limit the engine
-  returns `RESOURCE_EXHAUSTED`, which the SDK retries with backoff.
-- **Fairness:** each pod polls only its own queues. Claim batch sizes are capped per namespace, so one tenant's backlog
-  cannot occupy the whole connection pool.
-- **Auth:** in-process callers are bound to the namespaces their integration configures. The external gRPC port needs
-  a JWT whose claims list the allowed namespaces (same model as the Go runtime's authorizer).
+Decided 2026-12-01: an engine database serves **one integration**. Its pods share the database, and during a rolling
+deployment pods of two versions of the integration run at the same time. Any pod serves the API (start, signal,
+query, update, describe, list, reset), because those calls only read and write the database. Workflow code runs only
+on a pod of the right version (section 7).
+
+- The `namespace_id` column stays on every table (it is cheap and keeps the Temporal API shape), but isolation tiers,
+  quotas and cross-integration fairness are out of scope.
+- **Version routing covers more than workflow tasks.** Queries and update handlers run workflow code, and activity
+  implementations can change between versions, so query tasks, update delivery and activity tasks carry the build id
+  of a pinned run. Queries and updates are database rows (section 5), so a v2 pod can accept the call while a v1
+  worker answers it.
+- **Engine version skew.** Each integration version ships its own engine, so two engine versions share one schema
+  during a rollout. Rules, enforced since M3:
+  - Mutable state preserves JSON fields it does not know (`Extensible`), so an older engine rewriting a run keeps
+    what a newer engine stored. History events are protobuf, which keeps unknown fields.
+  - Timer kinds are numbered without gaps and an engine claims only the kinds it knows; task claims name their kinds.
+  - `wf_schema_version(version, min_engine)`: migrations are additive, and an engine whose schema level is below
+    `min_engine` refuses to start instead of writing data it cannot read.
 
 ## 9. Throughput
 
-Database round trips are the limit. The design keeps them few and short:
+Measured with `./gradlew :engine:benchmark` (1000 workflows of 3 activities, 16 concurrent starters) on a laptop, with
+Postgres 16 in a local VM at 1.3 ms per round trip:
 
-1. **Sticky queues** (section 6): the common path needs no full-history read.
-2. **Local sync match:** after a commit creates a task, the pod offers it to its own waiting poller, which claims it by
-   primary key. No queue scan.
-3. **Wake-ups:** local notify after commit; Postgres `LISTEN/NOTIFY` across pods where available; otherwise adaptive
-   polling (50 ms when busy, backing off to 1 s when idle).
-4. **Batched claims:** one claim query leases up to N tasks for the pod's local pollers.
-5. **One history row per transaction**, not one per event.
-6. **Heartbeats in memory:** the worker heartbeating an activity runs in the same pod, so details stay in memory and
-   are persisted only near the heartbeat timeout.
-7. **Timers:** each pod keeps an in-memory schedule of timers it created and scans the table in batches for the rest.
-8. **Back-pressure** by namespace quotas (section 8).
+| Setup | Starts/s | Workflows/s | Activities/s |
+|---|---|---|---|
+| SQLite, 1 engine | 290–630 | 86–114 | 257–342 |
+| Postgres, 1 engine, 4 pollers | 226 | 20 | 60 |
+| Postgres, 1 engine, 12 pollers | 124 | 30 | 89 |
+| Postgres, 2 engines | 77–100 | 35–37 | 106–111 |
 
-A benchmark harness ships with M1 so numbers are measured rather than assumed.
+On this setup Postgres is round-trip bound (a workflow task is about ten statements and two commits). A database on
+the same host or LAN cuts each round trip several times. Changes M3 made after measuring:
+
+- **Wake-ups:** `LISTEN/NOTIFY` delivers each committed transaction's wake keys to every engine; a task wakes one
+  poller, and a poller that claims a task passes the wake-up on. Database polls are a fallback only (5 s for task
+  queues, 10 s for long polls), so idle engines and waiting result polls cost almost nothing.
+- **Timers:** due timers are leased in batches (`UPDATE … RETURNING` with a 30 s lease). Staleness is checked from one
+  unlocked read of the runs, stale timers are deleted in one statement, and only timers that still matter lock their
+  run. Before this, obsolete timeouts (most of them) each cost a locked transaction, and more engines made it worse.
+
+Built so far: sticky queues (section 6, the common path reads no full history), one history row per transaction, and
+the wake-ups and timer leasing above. Further levers, not yet built:
+
+1. **Local sync match:** after a commit creates a task, offer it to a waiting poller of the same engine, which claims
+   it by primary key instead of scanning the queue.
+2. **Batched task claims:** one claim leases several tasks for the engine's pollers.
+3. **Fewer statements per transaction:** fold the task and timer inserts and the notification into fewer round trips.
+4. **Heartbeats in memory:** the worker heartbeating an activity runs in the same pod, so details can stay in memory
+   and be persisted only near the heartbeat timeout.
+5. **Back-pressure:** return `RESOURCE_EXHAUSTED` when the connection pool or task backlog is saturated; the SDK
+   retries with backoff.
 
 ## 10. Failure model
 
@@ -246,13 +268,13 @@ behind the same interface.
 | M0 | design, build, schema, engine skeleton |
 | M1 | start, workflow tasks, activities (retry + timeouts), timers, complete/fail, history, describe on Postgres and SQLite, two-pod kill test (Postgres) (done; benchmark harness moved to M3) |
 | M2 | signals, updates, queries, sticky queues, children, cancel/terminate, continue-as-new, signal external, memo + search attributes (done) |
-| M3 | visibility list/count, reset, management API parity, module suite in `EMBEDDED` mode |
-| M4 | worker versioning with safe auto-upgrade, namespace quotas + isolation tiers |
+| M3 | visibility list/count/open/closed with the query subset, operator search attributes, reset, LISTEN/NOTIFY, timer leasing, benchmark harness, version-skew safety (done; module suite in `EMBEDDED` mode moved to M5) |
+| M4 | worker versioning with safe auto-upgrade; build-id routing for workflow, query, update and activity tasks |
 | M5 | `ballerina/workflow.runtime` package, module `EMBEDDED` mode, performance tuning |
 
 ## 16. Open decisions
 
 1. Default versioning behavior: pinned with safe auto-upgrade (proposed) or auto-upgrade.
-2. Default isolation tier for multi-tenant deployments: shared schema (proposed).
+2. ~~Default isolation tier~~: decided 2026-12-01, one integration per database (section 8).
 3. Whether the external gRPC port is on by default (proposed: off).
 4. The Temporal SDK test server (MIT) is the protocol reference. Code taken from it keeps its MIT notice in `NOTICE`.

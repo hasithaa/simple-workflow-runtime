@@ -427,7 +427,7 @@ final class Ops {
         ms.parentInitiatedEventId = r.parentInitiatedEventId;
         ms.rootWorkflowId = r.rootWorkflowId;
         ms.rootRunId = r.rootRunId;
-        r.searchAttributes.getIndexedFieldsMap().forEach((k, v) -> ms.searchAttributes.put(k, v.toByteArray()));
+        SearchAttributeIndex.upsert(ms, r.searchAttributes.getIndexedFieldsMap());
         r.memo.getFieldsMap().forEach((k, v) -> ms.memo.put(k, v.toByteArray()));
 
         Mutation m = new Mutation(tx, ms);
@@ -489,6 +489,9 @@ final class Ops {
         }
         store.insert(tx, ms);
         store.appendHistory(tx, ms.namespaceId, ms.runId, m.events);
+        if (!ms.searchAttributes.isEmpty()) {
+            SearchAttributeIndex.reindex(tx, ms);
+        }
         afterCommit(m);
         return m;
     }
@@ -498,6 +501,9 @@ final class Ops {
     void commit(Mutation m, long dbVersion) throws SQLException {
         store.appendHistory(m.tx, m.ms.namespaceId, m.ms.runId, m.events);
         store.update(m.tx, m.ms, dbVersion);
+        if (m.searchAttributesChanged) {
+            SearchAttributeIndex.reindex(m.tx, m.ms);
+        }
         if (m.closed) {
             store.updateCurrentStatus(m.tx, m.ms);
         }
@@ -509,13 +515,15 @@ final class Ops {
         List<String> keys = new ArrayList<>(m.wakeKeys);
         long timerMs = m.earliestTimerMs;
         HistoryEngine.TimerHint hint = timerHint;
-        m.tx.afterCommit(() -> {
-            notifier.signal(runKey);
-            keys.forEach(notifier::signal);
-            if (timerMs != Long.MAX_VALUE) {
-                hint.timerAdded(timerMs);
-            }
-        });
+        m.tx.publish(runKey);
+        keys.forEach(m.tx::publish);
+        if (timerMs == 0) {
+            // Outbox rows are due at once; other engines' timer processors may take them.
+            m.tx.publish(Notifier.TIMERS_KEY);
+        }
+        if (timerMs != Long.MAX_VALUE) {
+            m.tx.afterCommit(() -> hint.timerAdded(timerMs));
+        }
     }
 
     // ---------------------------------------------------------------- helpers

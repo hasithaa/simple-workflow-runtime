@@ -151,7 +151,8 @@ final class Commands {
                                 UpsertWorkflowSearchAttributesEventAttributes.newBuilder()
                                         .setWorkflowTaskCompletedEventId(completedEventId)
                                         .setSearchAttributes(attrs)));
-                attrs.getIndexedFieldsMap().forEach((k, v) -> ms.searchAttributes.put(k, v.toByteArray()));
+                SearchAttributeIndex.upsert(ms, attrs.getIndexedFieldsMap());
+                m.searchAttributesChanged = true;
                 return false;
             }
             case COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES -> {

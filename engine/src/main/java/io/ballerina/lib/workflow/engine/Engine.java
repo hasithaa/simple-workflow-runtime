@@ -19,9 +19,11 @@
 package io.ballerina.lib.workflow.engine;
 
 import io.ballerina.lib.workflow.engine.core.EngineCore;
+import io.ballerina.lib.workflow.engine.frontend.OperatorServiceImpl;
 import io.ballerina.lib.workflow.engine.frontend.WorkflowServiceImpl;
 import io.ballerina.lib.workflow.engine.store.Database;
 import io.ballerina.lib.workflow.engine.store.Dialect;
+import io.ballerina.lib.workflow.engine.store.PgListener;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.inprocess.InProcessChannelBuilder;
@@ -44,6 +46,8 @@ import java.util.concurrent.TimeUnit;
 // An embedded workflow engine serving the Temporal API in-process. Several engines may share one Postgres database.
 public final class Engine implements AutoCloseable {
     public static final String VERSION = "0.1.0";
+    // Schema level this engine reads and writes; raised only with an additive migration.
+    public static final int SCHEMA_LEVEL = 1;
     private static final Logger LOG = LoggerFactory.getLogger(Engine.class);
     private static final String HEALTH_SERVICE = "temporal.api.workflowservice.v1.WorkflowService";
     private static final long SQLITE_LOCK_STALE_MS = 30_000;
@@ -55,6 +59,7 @@ public final class Engine implements AutoCloseable {
     private Server server;
     private ExecutorService rpcExecutor;
     private ScheduledExecutorService housekeeping;
+    private PgListener listener;
 
     private Engine(Builder config) {
         this.config = config;
@@ -79,10 +84,17 @@ public final class Engine implements AutoCloseable {
             if (config.manageSchema) {
                 db.applySchema();
             }
+            db.checkSchema(SCHEMA_LEVEL, config.manageSchema);
             if (db.dialect() == Dialect.SQLITE) {
                 acquireSqliteLock();
             }
             core = new EngineCore(db, engineId);
+            EngineCore started = core;
+            db.setPublishListener(started::onPublished);
+            if (db.dialect() == Dialect.POSTGRES) {
+                listener = new PgListener(db, started::onPublished, engineId);
+                listener.start();
+            }
             core.namespaces().register(config.namespace, config.retentionMs);
             rpcExecutor = Executors.newVirtualThreadPerTaskExecutor();
             HealthStatusManager health = new HealthStatusManager();
@@ -90,6 +102,7 @@ public final class Engine implements AutoCloseable {
             server = InProcessServerBuilder.forName(serverName())
                     .executor(rpcExecutor)
                     .addService(new WorkflowServiceImpl(core, config.maxPollMs, "wf-engine-" + VERSION))
+                    .addService(new OperatorServiceImpl(core))
                     .addService(health.getHealthService())
                     .build()
                     .start();
@@ -135,6 +148,10 @@ public final class Engine implements AutoCloseable {
             server = null;
         }
         rpcExecutor = null;
+        if (listener != null) {
+            listener.close();
+            listener = null;
+        }
         if (core != null) {
             core.close();
             core = null;

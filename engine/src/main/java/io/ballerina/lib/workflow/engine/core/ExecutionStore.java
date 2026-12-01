@@ -35,6 +35,7 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 // SQL for executions, history, tasks and timers. Execution transactions only insert tasks and timers, never lock them.
 final class ExecutionStore {
@@ -53,6 +54,9 @@ final class ExecutionStore {
     static final int TIMER_SIGNAL_EXTERNAL = 8;
     static final int TIMER_CANCEL_EXTERNAL = 9;
     static final int TIMER_PARENT_CLOSE_POLICY = 10;
+    // Timer kinds are numbered without gaps; an engine claims only the kinds it knows, so rows a newer engine
+    // wrote during a rolling deployment wait for that engine.
+    static final int MAX_KNOWN_TIMER_KIND = TIMER_PARENT_CLOSE_POLICY;
 
     static final int QUERY_PENDING = 0;
     static final int QUERY_DISPATCHED = 1;
@@ -298,8 +302,8 @@ final class ExecutionStore {
     }
 
     List<Long> dueTimerIds(Tx tx, int limit) throws SQLException {
-        String sql = "SELECT id FROM wf_timers WHERE due_ms <= " + tx.dialect().nowMillis()
-                + " ORDER BY due_ms, id LIMIT ?";
+        String sql = "SELECT id FROM wf_timers WHERE kind <= " + MAX_KNOWN_TIMER_KIND + " AND due_ms <= "
+                + tx.dialect().nowMillis() + " ORDER BY due_ms, id LIMIT ?";
         List<Long> ids = new ArrayList<>();
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setInt(1, limit);
@@ -312,9 +316,70 @@ final class ExecutionStore {
         return ids;
     }
 
+    // Leases up to limit due timers this engine knows; rows leased by another live engine are skipped.
+    List<TimerRow> leaseDueTimers(Tx tx, int limit, long leaseMs) throws SQLException {
+        String now = tx.dialect().nowMillis();
+        String sql = "UPDATE wf_timers SET lease_ms = " + now + " + ? WHERE id IN (SELECT id FROM wf_timers"
+                + " WHERE kind <= " + MAX_KNOWN_TIMER_KIND + " AND due_ms <= " + now
+                + " AND (lease_ms IS NULL OR lease_ms <= " + now + ") ORDER BY due_ms, id LIMIT ?"
+                + tx.dialect().skipLocked() + ")"
+                + " RETURNING id, namespace_id, workflow_id, run_id, kind, ref_id, ref_text, attempt";
+        List<TimerRow> rows = new ArrayList<>();
+        try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
+            ps.setLong(1, leaseMs);
+            ps.setInt(2, limit);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rows.add(new TimerRow(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4),
+                            rs.getInt(5), rs.getLong(6), rs.getString(7), rs.getInt(8)));
+                }
+            }
+        }
+        return rows;
+    }
+
+    void deleteTimers(Tx tx, List<Long> ids) throws SQLException {
+        if (ids.isEmpty()) {
+            return;
+        }
+        try (PreparedStatement ps = tx.connection().prepareStatement("DELETE FROM wf_timers WHERE id = ?")) {
+            for (Long id : ids) {
+                ps.setLong(1, id);
+                ps.addBatch();
+            }
+            ps.executeBatch();
+        }
+    }
+
+    // Current state of several runs in one read, without locks; for cheap staleness checks.
+    Map<String, MutableState> loadStates(Tx tx, String namespaceId, java.util.Collection<String> runIds)
+            throws SQLException {
+        Map<String, MutableState> out = new java.util.HashMap<>();
+        if (runIds.isEmpty()) {
+            return out;
+        }
+        String marks = String.join(", ", java.util.Collections.nCopies(runIds.size(), "?"));
+        String sql = "SELECT run_id, state FROM wf_executions WHERE namespace_id = ? AND run_id IN (" + marks + ")";
+        try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
+            ps.setString(1, namespaceId);
+            int i = 2;
+            for (String runId : runIds) {
+                ps.setString(i++, runId);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.put(rs.getString(1), fromJson(rs.getBytes(2)));
+                }
+            }
+        }
+        return out;
+    }
+
     // Milliseconds until the earliest timer is due, or -1 when there is none.
     long millisToNextTimer(Tx tx) throws SQLException {
-        String sql = "SELECT MIN(due_ms) - " + tx.dialect().nowMillis() + " FROM wf_timers";
+        String now = tx.dialect().nowMillis();
+        String sql = "SELECT MIN(CASE WHEN lease_ms IS NOT NULL AND lease_ms > " + now + " THEN lease_ms"
+                + " ELSE due_ms END) - " + now + " FROM wf_timers WHERE kind <= " + MAX_KNOWN_TIMER_KIND;
         try (PreparedStatement ps = tx.connection().prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
             if (rs.next()) {
@@ -327,7 +392,7 @@ final class ExecutionStore {
 
     TimerRow claimTimer(Tx tx, long id) throws SQLException {
         String sql = "SELECT id, namespace_id, workflow_id, run_id, kind, ref_id, ref_text, attempt FROM wf_timers"
-                + " WHERE id = ?" + tx.dialect().skipLocked();
+                + " WHERE id = ? AND kind <= " + MAX_KNOWN_TIMER_KIND + tx.dialect().skipLocked();
         TimerRow row;
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setLong(1, id);

@@ -145,7 +145,7 @@ final class CrossExecution {
         }
         String[] ref = row.refText().split("\\|", 2);
         ExecutionStore.Loaded child = store.load(parent.tx, ref[0], ref[1], false);
-        if (child == null) {
+        if (child == null || !child.state().workflowId.equals(ci.workflowId)) {
             return false;
         }
         long lastId = child.state().nextEventId - 1;

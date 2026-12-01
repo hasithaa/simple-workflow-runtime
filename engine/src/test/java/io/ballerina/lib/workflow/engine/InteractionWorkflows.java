@@ -186,5 +186,35 @@ final class InteractionWorkflows {
         }
     }
 
+    static final io.temporal.common.SearchAttributeKey<String> STAGE =
+            io.temporal.common.SearchAttributeKey.forKeyword("Stage");
+
+    // Marks its progress in a custom search attribute.
+    @WorkflowInterface
+    public interface Tagged {
+        @WorkflowMethod
+        String run();
+
+        @SignalMethod
+        void finish();
+    }
+
+    public static final class TaggedImpl implements Tagged {
+        private boolean finished;
+
+        @Override
+        public String run() {
+            Workflow.upsertTypedSearchAttributes(STAGE.valueSet("started"));
+            Workflow.await(() -> finished);
+            Workflow.upsertTypedSearchAttributes(STAGE.valueSet("done"));
+            return "tagged";
+        }
+
+        @Override
+        public void finish() {
+            finished = true;
+        }
+    }
+
     static final ParentClosePolicy DEFAULT_POLICY = ParentClosePolicy.PARENT_CLOSE_POLICY_TERMINATE;
 }
