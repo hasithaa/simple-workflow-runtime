@@ -1,0 +1,33 @@
+# Every template and fault pattern at a small scale on SQLite: the CI gate for engine changes.
+seed: 7
+database:
+  type: sqlite
+  path: build/smoke.db
+engines: 1
+duration: 15s
+arrival:
+  pattern: poisson
+  rate: 8
+mix:
+  single: 2
+  humanTask: 1
+  events: 2
+faults:
+  reorder: 0.4
+  duplicate: 0.3
+  late: 0.15
+  partial: 0.15
+  wrongCorrelation: 0.15
+  transientFailure: 0.3
+  permanentFailure: 0.1
+templates:
+  humanTask:
+    deadline: 5s
+    reminderEvery: 1500ms
+  events:
+    minEvents: 2
+    maxEvents: 6
+    window: 2s
+    deadline: 6s
+ledger: build/smoke-ledger.jsonl
+drainTimeout: 60s

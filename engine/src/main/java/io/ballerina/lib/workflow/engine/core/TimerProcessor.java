@@ -1,7 +1,7 @@
 /*
- * Copyright (c) 2026, WSO2 LLC. (http://www.wso2.com).
+ * Copyright (c) 2026, Choreo Labs LLC. (https://choreolabs.com).
  *
- * WSO2 LLC. licenses this file to you under the Apache License,
+ * Choreo Labs licenses this file to you under the Apache License,
  * Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License.
  * You may obtain a copy of the License at
@@ -37,8 +37,10 @@ final class TimerProcessor implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(TimerProcessor.class);
     private static final int BATCH = 100;
     private static final long IDLE_POLL_MS = 1000;
-    // A leased batch not processed within this time (the engine died) becomes due again for other engines.
-    private static final long LEASE_MS = 30_000;
+    // A leased batch not processed within this time (the engine died) becomes due again for other engines. Kept
+    // short: a crashed engine delays its leased timers by this much. Firing claims each row, so an engine that takes
+    // over an expired lease cannot fire a timer twice.
+    private static final long LEASE_MS = 3_000;
 
     private final Database db;
     private final ExecutionStore store;

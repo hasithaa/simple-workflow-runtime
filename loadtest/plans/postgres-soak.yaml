@@ -1,0 +1,29 @@
+# A longer Poisson run with bursts of human tasks and shipments, for latency and stability.
+seed: 23
+database:
+  type: postgres
+  url: jdbc:postgresql://localhost:25432/swr
+  user: swr
+  password: swr-test
+engines: 2
+workers:
+  workflowPollers: 12
+  activityPollers: 12
+duration: 5m
+arrival:
+  pattern: poisson
+  rate: 15
+mix:
+  single: 3
+  humanTask: 2
+  events: 3
+faults:
+  reorder: 0.3
+  duplicate: 0.2
+  late: 0.1
+  partial: 0.1
+  wrongCorrelation: 0.1
+  transientFailure: 0.2
+  permanentFailure: 0.05
+ledger: build/soak-ledger.jsonl
+drainTimeout: 300s

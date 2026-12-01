@@ -14,7 +14,8 @@ Design: [docs/design.md](docs/design.md).
 
 ## Status
 
-M1 (core loop), M2 (workflow interaction), M3 (visibility, reset, throughput) and M4 (worker versioning) are done. Working against the real
+M1 (core loop), M2 (workflow interaction), M3 (visibility, reset, throughput), M4 (worker versioning) and M5 (load and
+verification framework) are done. Working against the real
 Temporal Java SDK 1.32 on both databases:
 
 - start with id reuse and conflict policies, request-id dedup, signal-with-start, cancel and terminate
@@ -35,13 +36,14 @@ Temporal Java SDK 1.32 on both databases:
 - worker versioning (Temporal Worker Deployments): automatic or manual promotion, runs pinned to their version for
   workflow, activity and query tasks, auto-upgrade runs, safe upgrade of pinned runs by replay on the new code, and
   `CURRENT`/`DRAINING`/`DRAINED` status per version
+- a load and verification framework (`loadtest/`): seeded plans run single, human-task and event-driven templates
+  with reordered, duplicate, late and partial events, wrong correlation, failures and engine crashes, then verify every
+  run from the database alone (`./gradlew :loadtest:run --args="run plans/sqlite-smoke.yaml"`)
 
 Throughput numbers and how to measure them: [docs/design.md](docs/design.md#9-throughput)
 (`./gradlew :engine:benchmark -Pargs="postgres 1000 3 2"`).
 
-Next (M5): a load and verification framework: templated workflows, a seeded load driver with fault patterns
-(reordered, duplicate, late and partial events, wrong correlation, crashes, rollouts) and a verifier that checks every
-run from the database contents. See [docs/design.md](docs/design.md#17-load-and-verification-framework-m5).
+Next (M6): the `ballerina/workflow.runtime` package and the module's `EMBEDDED` mode.
 
 ## Use
 
@@ -79,4 +81,4 @@ SWR_PG_URL=jdbc:postgresql://localhost:25432/swr ./gradlew test
 
 ## License
 
-Apache License 2.0.
+Apache License 2.0. Copyright (c) 2026, Choreo Labs LLC.

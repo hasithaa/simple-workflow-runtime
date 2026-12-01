@@ -278,7 +278,7 @@ behind the same interface.
 | M2 | signals, updates, queries, sticky queues, children, cancel/terminate, continue-as-new, signal external, memo + search attributes (done) |
 | M3 | visibility list/count/open/closed with the query subset, operator search attributes, reset, LISTEN/NOTIFY, timer leasing, benchmark harness, version-skew safety (done; module suite in `EMBEDDED` mode moved to M5) |
 | M4 | worker versioning: deployments, automatic and manual promotion, build-id routing for workflow, activity and query tasks, pinned and auto-upgrade runs, safe upgrade by replay, drainage status (done) |
-| M5 | load and verification framework (section 17) |
+| M5 | load and verification framework (section 17) (done, embedded driving) |
 | M6 | `ballerina/workflow.runtime` package, module `EMBEDDED` mode, module test suite, performance tuning |
 
 ## 16. Open decisions
@@ -332,3 +332,17 @@ It reports per-template pass or fail with the failing ids, plus latency percenti
 
 **Delivery.** A `loadtest` Gradle module with a CLI (`run plan.yaml`, `verify --db … --ledger …`), plans for a CI
 smoke run and a long soak, and the templates as Java SDK workflows first (Ballerina templates follow with M6).
+
+**As built (M5, 2026-12-01).** Embedded driving first: the driver starts the engines and workers itself. Remote
+driving (through the integration's HTTP API) follows with the Ballerina templates in M6.
+
+- `loadtest/plans/sqlite-smoke.yaml` (CI gate: 123 runs, every template and fault pattern),
+  `postgres-chaos.yaml` (two engines, engine 1 crashes twice) and `postgres-soak.yaml` (5 minutes).
+- Expectations are exact where timing allows. Two kinds of check never depend on timing: each result must follow
+  from the run's own history (a shipment's from its recorded signals, an approval's from the decision it accepted),
+  and the history and table invariants. A run that overlapped a crash is marked `disturbed`: its timing-only
+  expectations (a late action landing on a deadline the crash delayed) are reported as relaxed, not as failures.
+- The verifier is shown to catch damage: a deleted history batch, a status that contradicts the history, a wrong
+  current-run pointer, lost work (a waiting task with no task row) and a wrong expected result.
+- The first chaos run found an engine issue: a crashed engine's leased timers waited out a 30 s lease. The lease is
+  now 3 s (an engine that takes over an expired lease still claims each timer, so none fires twice).
