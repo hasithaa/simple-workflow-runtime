@@ -65,6 +65,22 @@ import io.temporal.api.workflowservice.v1.ShutdownWorkerRequest;
 import io.temporal.api.workflowservice.v1.ShutdownWorkerResponse;
 import io.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest;
 import io.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse;
+import io.temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest;
+import io.temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateResponse;
+import io.temporal.api.workflowservice.v1.QueryWorkflowRequest;
+import io.temporal.api.workflowservice.v1.QueryWorkflowResponse;
+import io.temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionResponse;
+import io.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest;
+import io.temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse;
+import io.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse;
+import io.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse;
+import io.temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse;
+import io.temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse;
 import io.temporal.api.workflowservice.v1.WorkflowServiceGrpc;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -131,7 +147,7 @@ public final class WorkflowServiceImpl extends WorkflowServiceGrpc.WorkflowServi
     public void startWorkflowExecution(StartWorkflowExecutionRequest request,
                                        StreamObserver<StartWorkflowExecutionResponse> observer) {
         handle(observer, () -> {
-            HistoryEngine.StartResult result = core.history().start(namespaceId(request.getNamespace()), request);
+            HistoryEngine.StartResult result = core.history().start(namespace(request.getNamespace()), request);
             return StartWorkflowExecutionResponse.newBuilder()
                     .setRunId(result.runId())
                     .setStarted(result.started())
@@ -229,20 +245,96 @@ public final class WorkflowServiceImpl extends WorkflowServiceGrpc.WorkflowServi
     @Override
     public void resetStickyTaskQueue(ResetStickyTaskQueueRequest request,
                                      StreamObserver<ResetStickyTaskQueueResponse> observer) {
-        // Sticky queues are not routed to yet, so there is nothing to reset.
-        handle(observer, ResetStickyTaskQueueResponse::getDefaultInstance);
+        handle(observer, () -> {
+            core.history().resetSticky(namespaceId(request.getNamespace()), request.getExecution());
+            return ResetStickyTaskQueueResponse.getDefaultInstance();
+        });
     }
 
     @Override
     public void shutdownWorker(ShutdownWorkerRequest request, StreamObserver<ShutdownWorkerResponse> observer) {
-        handle(observer, ShutdownWorkerResponse::getDefaultInstance);
+        handle(observer, () -> {
+            core.history().shutdownWorker(namespaceId(request.getNamespace()), request.getStickyTaskQueue());
+            return ShutdownWorkerResponse.getDefaultInstance();
+        });
     }
 
-    private String namespaceId(String name) {
+    @Override
+    public void signalWorkflowExecution(SignalWorkflowExecutionRequest request,
+                                        StreamObserver<SignalWorkflowExecutionResponse> observer) {
+        handle(observer, () -> {
+            core.history().signal(namespaceId(request.getNamespace()), request);
+            return SignalWorkflowExecutionResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void signalWithStartWorkflowExecution(SignalWithStartWorkflowExecutionRequest request,
+                                                 StreamObserver<SignalWithStartWorkflowExecutionResponse> observer) {
+        handle(observer, () -> {
+            HistoryEngine.StartResult result = core.history().signalWithStart(namespace(request.getNamespace()),
+                    request);
+            return SignalWithStartWorkflowExecutionResponse.newBuilder()
+                    .setRunId(result.runId())
+                    .setStarted(result.started())
+                    .build();
+        });
+    }
+
+    @Override
+    public void requestCancelWorkflowExecution(RequestCancelWorkflowExecutionRequest request,
+                                               StreamObserver<RequestCancelWorkflowExecutionResponse> observer) {
+        handle(observer, () -> {
+            core.history().requestCancel(namespaceId(request.getNamespace()), request);
+            return RequestCancelWorkflowExecutionResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void terminateWorkflowExecution(TerminateWorkflowExecutionRequest request,
+                                           StreamObserver<TerminateWorkflowExecutionResponse> observer) {
+        handle(observer, () -> {
+            core.history().terminate(namespaceId(request.getNamespace()), request);
+            return TerminateWorkflowExecutionResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void queryWorkflow(QueryWorkflowRequest request, StreamObserver<QueryWorkflowResponse> observer) {
+        handle(observer, () -> core.history().query(namespaceId(request.getNamespace()), request, pollDeadline()));
+    }
+
+    @Override
+    public void respondQueryTaskCompleted(RespondQueryTaskCompletedRequest request,
+                                          StreamObserver<RespondQueryTaskCompletedResponse> observer) {
+        handle(observer, () -> {
+            core.history().respondQuery(TaskToken.parse(request.getTaskToken()), request);
+            return RespondQueryTaskCompletedResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void updateWorkflowExecution(UpdateWorkflowExecutionRequest request,
+                                        StreamObserver<UpdateWorkflowExecutionResponse> observer) {
+        handle(observer, () -> core.history().update(namespaceId(request.getNamespace()), request, pollDeadline()));
+    }
+
+    @Override
+    public void pollWorkflowExecutionUpdate(PollWorkflowExecutionUpdateRequest request,
+                                            StreamObserver<PollWorkflowExecutionUpdateResponse> observer) {
+        handle(observer, () -> core.history().pollUpdate(namespaceId(request.getNamespace()), request,
+                pollDeadline()));
+    }
+
+    private Namespaces.Namespace namespace(String name) {
         if (name.isEmpty()) {
             throw Errors.invalidArgument("namespace is required");
         }
-        return core.namespaces().resolve(name).id();
+        return core.namespaces().resolve(name);
+    }
+
+    private String namespaceId(String name) {
+        return namespace(name).id();
     }
 
     private long pollDeadline() {

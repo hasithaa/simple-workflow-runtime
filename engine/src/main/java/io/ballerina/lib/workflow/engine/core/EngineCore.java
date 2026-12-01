@@ -31,7 +31,7 @@ public final class EngineCore implements AutoCloseable {
         ExecutionStore store = new ExecutionStore();
         Notifier notifier = new Notifier();
         this.namespaces = new Namespaces(db);
-        this.history = new HistoryEngine(db, store, notifier);
+        this.history = new HistoryEngine(db, store, notifier, namespaces);
         this.matching = new Matching(db, store, history, notifier);
         this.timers = new TimerProcessor(db, store, history, engineId);
     }

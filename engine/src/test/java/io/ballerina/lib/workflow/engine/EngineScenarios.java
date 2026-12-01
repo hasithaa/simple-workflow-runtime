@@ -23,11 +23,15 @@ import io.temporal.api.enums.v1.EventType;
 import io.temporal.api.enums.v1.WorkflowExecutionStatus;
 import io.temporal.api.history.v1.HistoryEvent;
 import io.temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest;
+import io.temporal.api.enums.v1.TaskQueueKind;
 import io.temporal.client.WorkflowClient;
 import io.temporal.client.WorkflowExecutionAlreadyStarted;
 import io.temporal.client.WorkflowFailedException;
 import io.temporal.client.WorkflowOptions;
 import io.temporal.client.WorkflowStub;
+import io.temporal.client.WorkflowUpdateException;
+import io.temporal.failure.CanceledFailure;
+import io.temporal.failure.TerminatedFailure;
 import io.temporal.failure.ActivityFailure;
 import io.temporal.failure.ApplicationFailure;
 import io.temporal.worker.Worker;
@@ -74,7 +78,10 @@ abstract class EngineScenarios {
     }
 
     static void registerAll(Worker worker) {
-        worker.registerWorkflowImplementationTypes(TestWorkflows.GreeterImpl.class, TestWorkflows.FanOutImpl.class);
+        worker.registerWorkflowImplementationTypes(TestWorkflows.GreeterImpl.class, TestWorkflows.FanOutImpl.class,
+                InteractionWorkflows.ApprovalImpl.class, InteractionWorkflows.ParentImpl.class,
+                InteractionWorkflows.SleeperImpl.class, InteractionWorkflows.CountdownImpl.class,
+                InteractionWorkflows.NotifierImpl.class, InteractionWorkflows.StepsImpl.class);
         worker.registerActivitiesImplementations(new TestWorkflows.GreetingsImpl());
     }
 
@@ -167,8 +174,131 @@ abstract class EngineScenarios {
         assertEquals("Hello Eve (attempt 1)", WorkflowStub.fromTyped(first).getResult(String.class));
     }
 
+    @Test
+    void deliversSignalsAndAnswersQueries() {
+        String id = newId();
+        InteractionWorkflows.Approval stub = newStub(InteractionWorkflows.Approval.class, id);
+        WorkflowClient.start(stub::collect);
+        stub.approve("ann");
+        stub.approve("bob");
+        assertEquals(List.of("ann", "bob"), stub.approvals());
+        stub.approve("done");
+        assertEquals(List.of("ann", "bob", "done"), WorkflowStub.fromTyped(stub).getResult(List.class));
+        // A closed workflow is still queryable by replaying its history.
+        assertEquals(List.of("ann", "bob", "done"), stub.approvals());
+    }
+
+    @Test
+    void completesAndRejectsUpdates() {
+        String id = newId();
+        InteractionWorkflows.Approval stub = newStub(InteractionWorkflows.Approval.class, id);
+        WorkflowClient.start(stub::collect);
+        assertEquals(1, stub.approveAndCount("ann"));
+        assertEquals(2, stub.approveAndCount("bob"));
+        assertThrows(WorkflowUpdateException.class, () -> stub.approveAndCount(" "));
+        stub.approve("done");
+        assertEquals(List.of("ann", "bob", "done"), WorkflowStub.fromTyped(stub).getResult(List.class));
+        List<EventType> types = history(id).stream().map(HistoryEvent::getEventType).toList();
+        assertEquals(2, types.stream().filter(t -> t == EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
+                .count(), types::toString);
+        assertEquals(2, types.stream().filter(t -> t == EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED)
+                .count(), types::toString);
+    }
+
+    @Test
+    void signalWithStartStartsThenSignals() {
+        String id = newId();
+        InteractionWorkflows.Approval stub = newStub(InteractionWorkflows.Approval.class, id);
+        WorkflowStub untyped = WorkflowStub.fromTyped(stub);
+        untyped.signalWithStart("approve", new Object[]{"ann"}, new Object[]{});
+        WorkflowStub again = sdk.client.newUntypedWorkflowStub("Approval", WorkflowOptions.newBuilder()
+                .setTaskQueue(taskQueue).setWorkflowId(id).build());
+        again.signalWithStart("approve", new Object[]{"done"}, new Object[]{});
+        assertEquals(List.of("ann", "done"), untyped.getResult(List.class));
+    }
+
+    @Test
+    void runsChildWorkflow() {
+        String id = newId();
+        String result = newStub(InteractionWorkflows.Parent.class, id).run("Kid", false);
+        assertEquals("parent got: Hello Kid (attempt 1)", result);
+        List<EventType> types = history(id).stream().map(HistoryEvent::getEventType).toList();
+        assertTrue(types.contains(EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED), types::toString);
+        assertTrue(types.contains(EventType.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED), types::toString);
+        assertEquals(id, describeInfo(id + "-child").getParentExecution().getWorkflowId());
+    }
+
+    @Test
+    void terminatesChildWhenParentCloses() throws Exception {
+        String id = newId();
+        assertEquals("left " + id + "-sleeper", newStub(InteractionWorkflows.Parent.class, id).run("x", true));
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (describe(id + "-sleeper").getStatus() == WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(100);
+        }
+        assertEquals(WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TERMINATED,
+                describe(id + "-sleeper").getStatus());
+    }
+
+    @Test
+    void followsContinueAsNewChain() {
+        String id = newId();
+        assertEquals(3, newStub(InteractionWorkflows.Countdown.class, id).count(3, 0));
+        assertEquals(WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED, describe(id).getStatus());
+    }
+
+    @Test
+    void cancelsWorkflow() {
+        String id = newId();
+        InteractionWorkflows.Approval stub = newStub(InteractionWorkflows.Approval.class, id);
+        WorkflowClient.start(stub::collect);
+        WorkflowStub untyped = WorkflowStub.fromTyped(stub);
+        untyped.cancel();
+        WorkflowFailedException e = assertThrows(WorkflowFailedException.class, () -> untyped.getResult(List.class));
+        assertInstanceOf(CanceledFailure.class, e.getCause());
+        assertEquals(WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_CANCELED, describe(id).getStatus());
+    }
+
+    @Test
+    void terminatesWorkflow() {
+        String id = newId();
+        InteractionWorkflows.Approval stub = newStub(InteractionWorkflows.Approval.class, id);
+        WorkflowClient.start(stub::collect);
+        WorkflowStub untyped = WorkflowStub.fromTyped(stub);
+        untyped.terminate("stop");
+        WorkflowFailedException e = assertThrows(WorkflowFailedException.class, () -> untyped.getResult(List.class));
+        assertInstanceOf(TerminatedFailure.class, e.getCause());
+        assertEquals(WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TERMINATED, describe(id).getStatus());
+    }
+
+    @Test
+    void signalsAnotherWorkflow() {
+        String target = newId();
+        InteractionWorkflows.Approval approval = newStub(InteractionWorkflows.Approval.class, target);
+        WorkflowClient.start(approval::collect);
+        newStub(InteractionWorkflows.Notifier.class, newId()).notify(target, "from-workflow");
+        approval.approve("done");
+        assertEquals(List.of("from-workflow", "done"), WorkflowStub.fromTyped(approval).getResult(List.class));
+    }
+
+    @Test
+    void routesLaterTasksToStickyQueue() {
+        String id = newId();
+        newStub(InteractionWorkflows.Steps.class, id).run(3);
+        boolean sticky = history(id).stream()
+                .filter(e -> e.getEventType() == EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED)
+                .anyMatch(e -> e.getWorkflowTaskScheduledEventAttributes().getTaskQueue().getKind()
+                        == TaskQueueKind.TASK_QUEUE_KIND_STICKY);
+        assertTrue(sticky, "no workflow task went to the sticky queue");
+    }
+
     protected List<HistoryEvent> history(String workflowId) {
         return sdk.client.fetchHistory(workflowId).getHistory().getEventsList();
+    }
+
+    protected io.temporal.api.workflow.v1.WorkflowExecutionInfo describeInfo(String workflowId) {
+        return describe(workflowId);
     }
 
     protected io.temporal.api.workflow.v1.WorkflowExecutionInfo describe(String workflowId) {

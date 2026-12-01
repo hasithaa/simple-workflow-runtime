@@ -14,17 +14,22 @@ Design: [docs/design.md](docs/design.md).
 
 ## Status
 
-Milestone M1 (core loop) is in progress. Working against the real Temporal Java SDK 1.32 on both databases:
+M1 (core loop) and M2 (workflow interaction) are done. Working against the real Temporal Java SDK 1.32 on both
+databases:
 
-- start (id reuse/conflict policies, request-id dedup), workflow tasks, workflow-task timeouts and failures
-- activities with retries, backoff, non-retryable failures, and start-to-close, schedule-to-start,
-  schedule-to-close and heartbeat timeouts; heartbeats and cancellation
-- durable timers, markers, search attribute and memo upserts, complete/fail/cancel workflow, run timeouts
-- events that arrive during a running workflow task are buffered, as Temporal does
-- `GetWorkflowExecutionHistory` (including the long-poll for results) and `DescribeWorkflowExecution`
-- two engines on one Postgres database; one is killed mid-activity and the other finishes the workflow
+- start with id reuse and conflict policies (including terminate-existing), request-id dedup, signal-with-start
+- workflow tasks with timeouts, failures and retries; sticky queues with partial history and a fallback to the
+  normal queue
+- activities with retries, backoff, non-retryable failures, all four timeouts, heartbeats and cancellation
+- durable timers, markers, search attribute and memo upserts, run timeouts
+- signals, queries (consistent: held while a workflow task is pending), updates (accept, reject, complete)
+- child workflows with parent-close policies, signalling and cancelling other workflows, continue-as-new
+- cancel and terminate; events that arrive during a running workflow task are buffered, as Temporal does
+- `GetWorkflowExecutionHistory` (including the result long-poll) and `DescribeWorkflowExecution`
+- two engines on one Postgres database: either engine serves clients, queries and updates are answered by whichever
+  engine has the worker, and an engine killed mid-activity is recovered by the other
 
-Next (M2): signals, updates, queries, sticky queues, child workflows, cancel/terminate, continue-as-new.
+Next (M3): visibility (`ListWorkflowExecutions`, `CountWorkflowExecutions`), reset, management API parity.
 
 ## Use
 

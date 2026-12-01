@@ -69,6 +69,24 @@ class PostgresEngineTest extends EngineScenarios {
         }
     }
 
+    // Engine B has no worker: its queries and updates are answered by engine A's worker through the database.
+    @Test
+    void queriesAndUpdatesThroughAnotherEngine() {
+        try (Engine other = postgresEngine("engine-b").start();
+             SdkHarness otherSdk = new SdkHarness(other)) {
+            String id = newId();
+            InteractionWorkflows.Approval stub = otherSdk.client.newWorkflowStub(InteractionWorkflows.Approval.class,
+                    io.temporal.client.WorkflowOptions.newBuilder().setTaskQueue(taskQueue).setWorkflowId(id).build());
+            io.temporal.client.WorkflowClient.start(stub::collect);
+            stub.approve("ann");
+            assertEquals(java.util.List.of("ann"), stub.approvals());
+            assertEquals(2, stub.approveAndCount("bob"));
+            stub.approve("done");
+            assertEquals(java.util.List.of("ann", "bob", "done"),
+                    io.temporal.client.WorkflowStub.fromTyped(stub).getResult(java.util.List.class));
+        }
+    }
+
     // Pod A dies mid-activity; pod B's engine fires the timeout and B's worker finishes the workflow.
     @Test
     void survivesEngineCrashMidActivity() throws Exception {

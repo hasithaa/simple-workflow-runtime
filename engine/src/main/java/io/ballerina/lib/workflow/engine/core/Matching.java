@@ -53,21 +53,26 @@ public final class Matching {
                 throw new InterruptedException("poll cancelled");
             }
             long seen = notifier.version(key);
-            HistoryEngine.WorkflowTaskStart start = db.inTx(tx -> {
+            // Query tasks share the workflow task queue: the SDK answers them through the same poller.
+            Object claimed = db.inTx(tx -> {
                 for (int i = 0; i < STALE_ROWS_PER_TX; i++) {
                     ExecutionStore.TaskRow row = store.claimTask(tx, namespaceId, taskQueue,
-                            ExecutionStore.TASK_WORKFLOW);
+                            ExecutionStore.TASK_WORKFLOW, ExecutionStore.TASK_QUERY);
                     if (row == null) {
                         return null;
                     }
-                    HistoryEngine.WorkflowTaskStart s = history.recordWorkflowTaskStarted(tx, row, identity);
-                    if (s != null) {
-                        return s;
+                    Object task = row.kind() == ExecutionStore.TASK_QUERY ? history.dispatchQuery(tx, row)
+                            : history.recordWorkflowTaskStarted(tx, row, identity);
+                    if (task != null) {
+                        return task;
                     }
                 }
                 return null;
             });
-            if (start != null) {
+            if (claimed instanceof PollWorkflowTaskQueueResponse query) {
+                return query;
+            }
+            if (claimed instanceof HistoryEngine.WorkflowTaskStart start) {
                 return history.workflowTaskResponse(start);
             }
             long remaining = deadlineMs - System.currentTimeMillis();

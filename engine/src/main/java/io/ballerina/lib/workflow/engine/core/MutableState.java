@@ -22,6 +22,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.temporal.api.enums.v1.WorkflowExecutionStatus;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -29,6 +30,7 @@ import java.util.TreeMap;
 // Per-run state the history does not carry; stored as JSON on the execution row.
 public final class MutableState {
     public String namespaceId;
+    public String namespaceName;
     public String workflowId;
     public String runId;
     public String firstRunId;
@@ -46,7 +48,20 @@ public final class MutableState {
     public String stickyQueue;
     public long stickyScheduleToStartMs;
     public String buildId;
+    public long executionExpirationMs;
+    public boolean cancelRequested;
+    public String parentNamespaceId;
+    public String parentNamespaceName;
+    public String parentWorkflowId;
+    public String parentRunId;
+    public long parentInitiatedEventId;
+    public String rootWorkflowId;
+    public String rootRunId;
     public WorkflowTaskInfo workflowTask;
+    public Map<Long, ChildInfo> children = new TreeMap<>();
+    public Map<Long, ExternalInfo> externalSignals = new TreeMap<>();
+    public Map<Long, ExternalInfo> externalCancels = new TreeMap<>();
+    public Map<String, UpdateInfo> updates = new LinkedHashMap<>();
     public Map<Long, ActivityInfo> activities = new TreeMap<>();
     public Map<String, TimerInfo> timers = new TreeMap<>();
     // Events that arrived while a workflow task was running; serialized HistoryEvents without ids.
@@ -102,6 +117,43 @@ public final class MutableState {
         public List<String> nonRetryableErrorTypes = new ArrayList<>();
         // Serialized ActivityTaskScheduledEventAttributes, used to build poll responses.
         public byte[] scheduledAttributes;
+    }
+
+    public static final class ChildInfo {
+        public long initiatedEventId;
+        // 0 until the child starts; -1 while the started event is buffered.
+        public long startedEventId;
+        public String namespaceId;
+        public String namespaceName;
+        public String workflowId;
+        public String runId;
+        public String workflowType;
+        public int parentClosePolicy;
+        // Serialized StartChildWorkflowExecutionInitiatedEventAttributes.
+        public byte[] attributes;
+    }
+
+    // A signal or cancel request this workflow sent to another workflow.
+    public static final class ExternalInfo {
+        public long initiatedEventId;
+        public String namespaceId;
+        public String namespaceName;
+        public byte[] attributes;
+    }
+
+    public static final class UpdateInfo {
+        public static final int REQUESTED = 1;
+        public static final int SENT = 2;
+        public static final int ACCEPTED = 3;
+        public static final int COMPLETED = 4;
+
+        public String updateId;
+        public int state = REQUESTED;
+        // Serialized temporal.api.update.v1.Request.
+        public byte[] request;
+        public long acceptedEventId;
+        // Serialized temporal.api.update.v1.Outcome once completed or rejected.
+        public byte[] outcome;
     }
 
     public static final class TimerInfo {

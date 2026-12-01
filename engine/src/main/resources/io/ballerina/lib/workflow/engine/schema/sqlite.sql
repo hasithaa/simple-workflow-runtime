@@ -87,6 +87,16 @@ CREATE TABLE IF NOT EXISTS wf_timers (
 );
 CREATE INDEX IF NOT EXISTS wf_timers_due ON wf_timers (due_ms, id);
 
+CREATE TABLE IF NOT EXISTS wf_queries (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    namespace_id TEXT NOT NULL,
+    run_id       TEXT NOT NULL,
+    request      BLOB NOT NULL,
+    state        INTEGER NOT NULL,
+    result       BLOB,
+    created_ms   INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS wf_engine_lock (
     id           INTEGER PRIMARY KEY,
     owner        TEXT NOT NULL,

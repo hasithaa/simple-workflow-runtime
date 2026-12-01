@@ -94,8 +94,14 @@ blob on the execution row, written in the same CAS. The history stays the source
   history. Retries follow the retry policy through `timers`.
 - **Signal / update / cancel / terminate**: CAS on the execution from whichever pod receives the call. Update callers
   wait on the outcome (local wake-up, otherwise a short DB poll).
-- **Query**: the receiving pod builds a legacy query task with the full history and hands it to its own local
-  poller. No forwarding.
+- **Query**: a row in `wf_queries` plus a query task on the workflow's task queue. Whichever engine's worker polls
+  that queue answers it; the caller's engine waits on the row. The task is held while a workflow task is scheduled
+  or running, so the answer reflects every event recorded before the query (Temporal's consistent query). This
+  replaces the earlier plan of local replay: the receiving pod may have no worker for that queue.
+- **Cross-execution effects** (start a child, report a child's close to its parent, signal or cancel another
+  workflow, apply a parent-close policy) are outbox rows in `wf_timers`, due at once. A transaction on one
+  execution never writes another execution's row; the timer processor applies each outbox row in its own
+  transaction, and Postgres deadlock detection plus the transaction retry cover the rare lock cycles.
 
 ## 6. Sticky execution
 
@@ -103,7 +109,9 @@ A sticky queue is a task queue whose name is unique to one worker, and that work
 records the sticky queue on the execution. The next workflow task goes to that queue with the SDK's sticky
 schedule-to-start timeout, and falls back to the normal queue when the timeout fires (the worker is gone or busy).
 The result is the SDK's in-memory workflow cache and partial-history responses with no pod-to-pod calls. This is the
-biggest throughput lever.
+biggest throughput lever. Moving a task back to the normal queue writes no history event; the stale sticky row is
+dropped when claimed. A failed or timed-out workflow task also clears the sticky queue, because the worker dropped
+its cached state. `ShutdownWorker` moves waiting sticky tasks at once; a crashed pod costs the sticky timeout (5 s).
 
 ## 7. Worker versioning
 
@@ -236,8 +244,8 @@ behind the same interface.
 | Milestone | Scope |
 |---|---|
 | M0 | design, build, schema, engine skeleton |
-| M1 | start, workflow tasks, activities (retry + timeouts), timers, complete/fail, history, describe on Postgres and SQLite, two-pod kill test (Postgres), benchmark harness |
-| M2 | signals, updates, queries, sticky queues, children, cancel/terminate, continue-as-new, signal external, memo + search attributes |
+| M1 | start, workflow tasks, activities (retry + timeouts), timers, complete/fail, history, describe on Postgres and SQLite, two-pod kill test (Postgres) (done; benchmark harness moved to M3) |
+| M2 | signals, updates, queries, sticky queues, children, cancel/terminate, continue-as-new, signal external, memo + search attributes (done) |
 | M3 | visibility list/count, reset, management API parity, module suite in `EMBEDDED` mode |
 | M4 | worker versioning with safe auto-upgrade, namespace quotas + isolation tiers |
 | M5 | `ballerina/workflow.runtime` package, module `EMBEDDED` mode, performance tuning |

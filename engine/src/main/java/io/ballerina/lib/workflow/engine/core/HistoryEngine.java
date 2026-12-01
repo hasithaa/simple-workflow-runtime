@@ -26,29 +26,27 @@ import io.ballerina.lib.workflow.engine.store.Database;
 import io.ballerina.lib.workflow.engine.store.StoreException;
 import io.ballerina.lib.workflow.engine.store.Tx;
 import io.temporal.api.command.v1.Command;
-import io.temporal.api.command.v1.ScheduleActivityTaskCommandAttributes;
 import io.temporal.api.common.v1.ActivityType;
 import io.temporal.api.common.v1.Memo;
 import io.temporal.api.common.v1.Payload;
 import io.temporal.api.common.v1.Payloads;
-import io.temporal.api.common.v1.RetryPolicy;
 import io.temporal.api.common.v1.SearchAttributes;
 import io.temporal.api.common.v1.WorkflowExecution;
 import io.temporal.api.common.v1.WorkflowType;
-import io.temporal.api.enums.v1.CommandType;
 import io.temporal.api.enums.v1.EventType;
 import io.temporal.api.enums.v1.HistoryEventFilterType;
+import io.temporal.api.enums.v1.ParentClosePolicy;
 import io.temporal.api.enums.v1.PendingActivityState;
+import io.temporal.api.enums.v1.QueryRejectCondition;
 import io.temporal.api.enums.v1.RetryState;
-import io.temporal.api.enums.v1.TaskQueueKind;
 import io.temporal.api.enums.v1.TimeoutType;
+import io.temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage;
 import io.temporal.api.enums.v1.WorkflowExecutionStatus;
 import io.temporal.api.enums.v1.WorkflowIdConflictPolicy;
 import io.temporal.api.enums.v1.WorkflowIdReusePolicy;
 import io.temporal.api.enums.v1.WorkflowTaskFailedCause;
 import io.temporal.api.failure.v1.Failure;
 import io.temporal.api.failure.v1.TimeoutFailureInfo;
-import io.temporal.api.history.v1.ActivityTaskCancelRequestedEventAttributes;
 import io.temporal.api.history.v1.ActivityTaskCanceledEventAttributes;
 import io.temporal.api.history.v1.ActivityTaskCompletedEventAttributes;
 import io.temporal.api.history.v1.ActivityTaskFailedEventAttributes;
@@ -57,62 +55,81 @@ import io.temporal.api.history.v1.ActivityTaskStartedEventAttributes;
 import io.temporal.api.history.v1.ActivityTaskTimedOutEventAttributes;
 import io.temporal.api.history.v1.History;
 import io.temporal.api.history.v1.HistoryEvent;
-import io.temporal.api.history.v1.MarkerRecordedEventAttributes;
-import io.temporal.api.history.v1.TimerCanceledEventAttributes;
 import io.temporal.api.history.v1.TimerFiredEventAttributes;
-import io.temporal.api.history.v1.TimerStartedEventAttributes;
-import io.temporal.api.history.v1.UpsertWorkflowSearchAttributesEventAttributes;
-import io.temporal.api.history.v1.WorkflowExecutionCanceledEventAttributes;
-import io.temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes;
-import io.temporal.api.history.v1.WorkflowExecutionFailedEventAttributes;
-import io.temporal.api.history.v1.WorkflowExecutionStartedEventAttributes;
 import io.temporal.api.history.v1.WorkflowExecutionTimedOutEventAttributes;
-import io.temporal.api.history.v1.WorkflowPropertiesModifiedEventAttributes;
 import io.temporal.api.history.v1.WorkflowTaskCompletedEventAttributes;
 import io.temporal.api.history.v1.WorkflowTaskFailedEventAttributes;
-import io.temporal.api.history.v1.WorkflowTaskScheduledEventAttributes;
 import io.temporal.api.history.v1.WorkflowTaskStartedEventAttributes;
 import io.temporal.api.history.v1.WorkflowTaskTimedOutEventAttributes;
-import io.temporal.api.taskqueue.v1.TaskQueue;
+import io.temporal.api.protocol.v1.Message;
+import io.temporal.api.query.v1.QueryRejected;
+import io.temporal.api.update.v1.UpdateRef;
 import io.temporal.api.workflow.v1.PendingActivityInfo;
+import io.temporal.api.workflow.v1.PendingChildExecutionInfo;
 import io.temporal.api.workflow.v1.WorkflowExecutionConfig;
 import io.temporal.api.workflow.v1.WorkflowExecutionInfo;
 import io.temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse;
 import io.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest;
 import io.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse;
 import io.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse;
+import io.temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest;
+import io.temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateResponse;
 import io.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse;
+import io.temporal.api.workflowservice.v1.QueryWorkflowRequest;
+import io.temporal.api.workflowservice.v1.QueryWorkflowResponse;
+import io.temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest;
 import io.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest;
 import io.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest;
+import io.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest;
 import io.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse;
 
 import java.nio.ByteBuffer;
 import java.sql.SQLException;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.LongFunction;
+import java.util.function.Supplier;
 
-// Temporal execution semantics on top of ExecutionStore: one method per state transition, each in one transaction.
+// Temporal execution semantics: one method per state transition, each in one transaction on one execution.
 public final class HistoryEngine {
-    static final long DEFAULT_WORKFLOW_TASK_TIMEOUT_MS = 10_000;
-    static final long MAX_WORKFLOW_TASK_TIMEOUT_MS = 120_000;
-    // Marks a buffered close event whose started event is the buffered event right before it.
-    private static final long STARTED_IS_PREVIOUS = -1;
+    private static final long DEFAULT_STICKY_SCHEDULE_TO_START_MS = 5_000;
+    private static final long MAX_WAIT_STEP_MS = 1000;
 
     private final Database db;
     private final ExecutionStore store;
     private final Notifier notifier;
-    private volatile TimerHint timerHint = delayMs -> { };
+    private final Ops ops;
+    private final Updates updates;
+    private final Commands commands;
+    private final CrossExecution cross;
+    private final Queries queries;
 
-    HistoryEngine(Database db, ExecutionStore store, Notifier notifier) {
+    HistoryEngine(Database db, ExecutionStore store, Notifier notifier, Namespaces namespaces) {
         this.db = db;
         this.store = store;
         this.notifier = notifier;
+        this.ops = new Ops(store, notifier);
+        this.updates = new Updates(ops);
+        this.commands = new Commands(ops, namespaces, updates);
+        this.cross = new CrossExecution(ops);
+        this.queries = new Queries(db, store, notifier);
     }
 
     void setTimerHint(TimerHint hint) {
-        this.timerHint = hint;
+        ops.setTimerHint(hint);
+    }
+
+    @FunctionalInterface
+    interface TimerHint {
+        void timerAdded(long delayMs);
     }
 
     // ---------------------------------------------------------------- start
@@ -120,13 +137,64 @@ public final class HistoryEngine {
     public record StartResult(String runId, boolean started) {
     }
 
-    public StartResult start(String namespaceId, StartWorkflowExecutionRequest req) {
-        validateStart(req);
+    public StartResult start(Namespaces.Namespace ns, StartWorkflowExecutionRequest req) {
+        validateStart(req.getWorkflowId(), req.getWorkflowType().getName(), req.getTaskQueue().getName(),
+                req.getCronSchedule());
+        Ops.NewRun r = newRun(ns, req.getWorkflowId(), req.getWorkflowType(), req.getTaskQueue().getName());
+        r.input = req.getInput();
+        r.executionTimeout = req.getWorkflowExecutionTimeout();
+        r.runTimeout = req.getWorkflowRunTimeout();
+        r.taskTimeout = req.getWorkflowTaskTimeout();
+        r.identity = req.getIdentity();
+        r.header = req.getHeader();
+        r.memo = req.getMemo();
+        r.searchAttributes = req.getSearchAttributes();
+        r.startDelayMs = Ops.millis(req.getWorkflowStartDelay());
+        if (req.hasRetryPolicy()) {
+            r.retryPolicy = req.getRetryPolicy();
+        }
+        return withStartRetry(() -> db.inTx(tx -> startRun(tx, r, req.getRequestId(), req.getWorkflowIdReusePolicy(),
+                req.getWorkflowIdConflictPolicy(), null, null)));
+    }
+
+    public StartResult signalWithStart(Namespaces.Namespace ns, SignalWithStartWorkflowExecutionRequest req) {
+        validateStart(req.getWorkflowId(), req.getWorkflowType().getName(), req.getTaskQueue().getName(),
+                req.getCronSchedule());
+        Ops.NewRun r = newRun(ns, req.getWorkflowId(), req.getWorkflowType(), req.getTaskQueue().getName());
+        r.input = req.getInput();
+        r.executionTimeout = req.getWorkflowExecutionTimeout();
+        r.runTimeout = req.getWorkflowRunTimeout();
+        r.taskTimeout = req.getWorkflowTaskTimeout();
+        r.identity = req.getIdentity();
+        r.header = req.getHeader();
+        r.memo = req.getMemo();
+        r.searchAttributes = req.getSearchAttributes();
+        r.startDelayMs = Ops.millis(req.getWorkflowStartDelay());
+        if (req.hasRetryPolicy()) {
+            r.retryPolicy = req.getRetryPolicy();
+        }
+        Ops.MutationHook signal = m -> ops.signal(m, req.getSignalName(), req.getSignalInput(), req.getIdentity(),
+                req.getHeader(), null);
+        return withStartRetry(() -> db.inTx(tx -> startRun(tx, r, req.getRequestId(), req.getWorkflowIdReusePolicy(),
+                req.getWorkflowIdConflictPolicy(), signal, signal)));
+    }
+
+    private static Ops.NewRun newRun(Namespaces.Namespace ns, String workflowId, WorkflowType type, String queue) {
+        Ops.NewRun r = new Ops.NewRun();
+        r.namespaceId = ns.id();
+        r.namespaceName = ns.name();
+        r.workflowId = workflowId;
+        r.workflowType = type;
+        r.taskQueue = queue;
+        return r;
+    }
+
+    // Two engines inserting the same new workflow id: the loser retries and sees the winner's run.
+    private StartResult withStartRetry(Supplier<StartResult> start) {
         for (int attempt = 1; ; attempt++) {
             try {
-                return db.inTx(tx -> startInTx(tx, namespaceId, req));
+                return start.get();
             } catch (StoreException e) {
-                // Two engines inserted the same new workflow id; the retry sees the winner's run.
                 if (attempt >= 3 || !db.dialect().isUniqueViolation(e.sqlException())) {
                     throw e;
                 }
@@ -134,115 +202,234 @@ public final class HistoryEngine {
         }
     }
 
-    private StartResult startInTx(Tx tx, String namespaceId, StartWorkflowExecutionRequest req) throws SQLException {
-        ExecutionStore.CurrentExecution current = store.current(tx, namespaceId, req.getWorkflowId(), true);
+    // onRunning: applied to the running execution instead of starting a new run (signal-with-start).
+    private StartResult startRun(Tx tx, Ops.NewRun r, String requestId, WorkflowIdReusePolicy reuse,
+                                 WorkflowIdConflictPolicy conflict, Ops.MutationHook beforeFirstTask,
+                                 Ops.MutationHook onRunning) throws SQLException {
+        ExecutionStore.CurrentExecution current = store.current(tx, r.namespaceId, r.workflowId, true);
         if (current != null) {
-            if (!req.getRequestId().isEmpty() && req.getRequestId().equals(current.requestId())) {
+            if (!requestId.isEmpty() && requestId.equals(current.requestId())) {
                 return new StartResult(current.runId(), true);
             }
             if (current.status() == WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING_VALUE) {
-                WorkflowIdConflictPolicy conflict = req.getWorkflowIdConflictPolicy();
+                if (onRunning != null) {
+                    mutateInTx(tx, r.namespaceId, current.runId(), m -> {
+                        onRunning.apply(m);
+                        return null;
+                    });
+                    return new StartResult(current.runId(), false);
+                }
                 if (conflict == WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING) {
                     return new StartResult(current.runId(), false);
                 }
                 if (conflict == WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
-                        || req.getWorkflowIdReusePolicy()
-                        == WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING) {
-                    throw Errors.unimplemented("terminating the running workflow on start is not supported yet");
+                        || reuse == WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING) {
+                    mutateInTx(tx, r.namespaceId, current.runId(), m -> {
+                        ops.terminate(m, "terminated by a new start of the workflow id", null, r.identity);
+                        return null;
+                    });
+                } else {
+                    throw Errors.alreadyStarted(r.workflowId, current.requestId(), current.runId());
                 }
-                throw Errors.alreadyStarted(req.getWorkflowId(), current.requestId(), current.runId());
-            }
-            WorkflowIdReusePolicy reuse = req.getWorkflowIdReusePolicy();
-            boolean closedOk = current.status() == WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED_VALUE;
-            if (reuse == WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE
+            } else if (reuse == WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE
                     || (reuse == WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY
-                    && closedOk)) {
-                throw Errors.alreadyStarted(req.getWorkflowId(), current.requestId(), current.runId());
+                    && current.status() == WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED_VALUE)) {
+                throw Errors.alreadyStarted(r.workflowId, current.requestId(), current.runId());
             }
         }
-
-        MutableState ms = new MutableState();
-        ms.namespaceId = namespaceId;
-        ms.workflowId = req.getWorkflowId();
-        ms.runId = UUID.randomUUID().toString();
-        ms.firstRunId = ms.runId;
-        ms.workflowType = req.getWorkflowType().getName();
-        ms.taskQueue = req.getTaskQueue().getName();
-        ms.startMs = System.currentTimeMillis();
-        ms.runTimeoutMs = millis(req.getWorkflowRunTimeout());
-        ms.executionTimeoutMs = millis(req.getWorkflowExecutionTimeout());
-        if (ms.runTimeoutMs <= 0 || (ms.executionTimeoutMs > 0 && ms.executionTimeoutMs < ms.runTimeoutMs)) {
-            ms.runTimeoutMs = ms.executionTimeoutMs;
-        }
-        long taskTimeout = millis(req.getWorkflowTaskTimeout());
-        ms.workflowTaskTimeoutMs = taskTimeout <= 0 ? DEFAULT_WORKFLOW_TASK_TIMEOUT_MS
-                : Math.min(taskTimeout, MAX_WORKFLOW_TASK_TIMEOUT_MS);
-        req.getSearchAttributes().getIndexedFieldsMap().forEach((k, v) -> ms.searchAttributes.put(k, v.toByteArray()));
-        req.getMemo().getFieldsMap().forEach((k, v) -> ms.memo.put(k, v.toByteArray()));
-
-        Mutation m = new Mutation(tx, ms);
-        WorkflowExecutionStartedEventAttributes.Builder started = WorkflowExecutionStartedEventAttributes.newBuilder()
-                .setWorkflowType(req.getWorkflowType())
-                .setTaskQueue(normalQueue(ms.taskQueue))
-                .setInput(req.getInput())
-                .setWorkflowExecutionTimeout(req.getWorkflowExecutionTimeout())
-                .setWorkflowRunTimeout(Durations.fromMillis(ms.runTimeoutMs))
-                .setWorkflowTaskTimeout(Durations.fromMillis(ms.workflowTaskTimeoutMs))
-                .setOriginalExecutionRunId(ms.runId)
-                .setFirstExecutionRunId(ms.runId)
-                .setIdentity(req.getIdentity())
-                .setAttempt(1)
-                .setHeader(req.getHeader())
-                .setMemo(req.getMemo())
-                .setSearchAttributes(req.getSearchAttributes())
-                .setWorkflowId(ms.workflowId);
-        if (req.hasRetryPolicy()) {
-            started.setRetryPolicy(req.getRetryPolicy());
-        }
-        if (req.hasWorkflowStartDelay()) {
-            started.setFirstWorkflowTaskBackoff(req.getWorkflowStartDelay());
-        }
-        if (ms.executionTimeoutMs > 0) {
-            started.setWorkflowExecutionExpirationTime(Timestamps.fromMillis(ms.startMs + ms.executionTimeoutMs));
-        }
-        add(m, HistoryEvent.newBuilder()
-                .setEventType(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED)
-                .setWorkflowExecutionStartedEventAttributes(started));
-        scheduleWorkflowTask(m, 1, millis(req.getWorkflowStartDelay()));
-        if (ms.runTimeoutMs > 0) {
-            timer(m, ExecutionStore.TIMER_WORKFLOW_RUN_TIMEOUT, 0, null, 0, ms.runTimeoutMs);
-        }
-
-        store.insert(tx, ms);
+        Mutation m = ops.createRun(tx, r, beforeFirstTask);
         if (current == null) {
-            store.insertCurrent(tx, ms, req.getRequestId());
+            store.insertCurrent(tx, m.ms, requestId);
         } else {
-            store.replaceCurrent(tx, ms, req.getRequestId());
+            store.replaceCurrent(tx, m.ms, requestId);
         }
-        store.appendHistory(tx, namespaceId, ms.runId, m.events);
-        afterCommit(m);
-        return new StartResult(ms.runId, true);
+        return new StartResult(m.ms.runId, true);
     }
 
-    private static void validateStart(StartWorkflowExecutionRequest req) {
-        if (req.getWorkflowId().isEmpty()) {
+    private static void validateStart(String workflowId, String type, String queue, String cron) {
+        if (workflowId.isEmpty()) {
             throw Errors.invalidArgument("workflow id is required");
         }
-        if (req.getWorkflowType().getName().isEmpty()) {
+        if (type.isEmpty()) {
             throw Errors.invalidArgument("workflow type is required");
         }
-        if (req.getTaskQueue().getName().isEmpty()) {
+        if (queue.isEmpty()) {
             throw Errors.invalidArgument("task queue is required");
         }
-        if (!req.getCronSchedule().isEmpty()) {
+        if (!cron.isEmpty()) {
             throw Errors.unimplemented("cron schedules are not supported");
+        }
+    }
+
+    // ---------------------------------------------------------------- client operations on a running workflow
+
+    public void signal(String namespaceId, SignalWorkflowExecutionRequest req) {
+        String runId = resolveRunId(namespaceId, req.getWorkflowExecution());
+        mutate(namespaceId, runId, m -> {
+            requireRunning(m.ms);
+            ops.signal(m, req.getSignalName(), req.getInput(), req.getIdentity(), req.getHeader(), null);
+            return null;
+        });
+    }
+
+    public void requestCancel(String namespaceId, RequestCancelWorkflowExecutionRequest req) {
+        String runId = resolveRunId(namespaceId, req.getWorkflowExecution());
+        mutate(namespaceId, runId, m -> {
+            requireRunning(m.ms);
+            ops.requestCancel(m, req.getReason(), req.getIdentity(), 0, null);
+            return null;
+        });
+    }
+
+    public void terminate(String namespaceId, TerminateWorkflowExecutionRequest req) {
+        String runId = resolveRunId(namespaceId, req.getWorkflowExecution());
+        mutate(namespaceId, runId, m -> {
+            requireRunning(m.ms);
+            ops.terminate(m, req.getReason(), req.hasDetails() ? req.getDetails() : null, req.getIdentity());
+            return null;
+        });
+    }
+
+    public void resetSticky(String namespaceId, WorkflowExecution execution) {
+        String runId = resolveRunId(namespaceId, execution);
+        mutate(namespaceId, runId, m -> {
+            if (m.ms.isRunning()) {
+                ops.resetSticky(m);
+            }
+            return null;
+        });
+    }
+
+    // A worker shut down: tasks waiting on its sticky queue move to the normal queue now, not at the timeout.
+    public void shutdownWorker(String namespaceId, String stickyQueue) {
+        if (stickyQueue.isEmpty()) {
+            return;
+        }
+        List<String> runs = db.read(tx -> store.runsWithTasks(tx, namespaceId, stickyQueue,
+                ExecutionStore.TASK_WORKFLOW));
+        for (String runId : runs) {
+            mutate(namespaceId, runId, m -> {
+                if (m.ms.isRunning() && stickyQueue.equals(m.ms.stickyQueue)) {
+                    ops.resetSticky(m);
+                }
+                return null;
+            });
+        }
+    }
+
+    private static void requireRunning(MutableState ms) {
+        if (!ms.isRunning()) {
+            throw Errors.notFound("workflow execution already completed");
+        }
+    }
+
+    // ---------------------------------------------------------------- queries
+
+    public QueryWorkflowResponse query(String namespaceId, QueryWorkflowRequest req, long deadlineMs)
+            throws InterruptedException {
+        MutableState ms = loadForRead(namespaceId, resolveRunId(namespaceId, req.getExecution()));
+        if (!ms.isRunning()) {
+            QueryRejectCondition condition = req.getQueryRejectCondition();
+            if (condition == QueryRejectCondition.QUERY_REJECT_CONDITION_NOT_OPEN
+                    || (condition == QueryRejectCondition.QUERY_REJECT_CONDITION_NOT_COMPLETED_CLEANLY
+                    && ms.status != WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED_VALUE)) {
+                return QueryWorkflowResponse.newBuilder()
+                        .setQueryRejected(QueryRejected.newBuilder()
+                                .setStatus(WorkflowExecutionStatus.forNumber(ms.status)))
+                        .build();
+            }
+        }
+        return queries.run(ms, req.getQuery(), deadlineMs);
+    }
+
+    PollWorkflowTaskQueueResponse dispatchQuery(Tx tx, ExecutionStore.TaskRow task) throws SQLException {
+        return queries.dispatch(tx, task);
+    }
+
+    public void respondQuery(TaskToken token, RespondQueryTaskCompletedRequest req) {
+        queries.respond(token, req);
+    }
+
+    // ---------------------------------------------------------------- updates
+
+    public UpdateWorkflowExecutionResponse update(String namespaceId, UpdateWorkflowExecutionRequest req,
+                                                  long deadlineMs) throws InterruptedException {
+        String runId = resolveRunId(namespaceId, req.getWorkflowExecution());
+        String updateId = req.getRequest().getMeta().getUpdateId();
+        if (updateId.isEmpty()) {
+            throw Errors.invalidArgument("update id is required");
+        }
+        MutableState current = loadForRead(namespaceId, runId);
+        if (!current.updates.containsKey(updateId)) {
+            mutate(namespaceId, runId, m -> {
+                if (m.ms.updates.containsKey(updateId)) {
+                    return null;
+                }
+                requireRunning(m.ms);
+                MutableState.UpdateInfo u = new MutableState.UpdateInfo();
+                u.updateId = updateId;
+                u.request = req.getRequest().toByteArray();
+                m.ms.updates.put(updateId, u);
+                ops.ensureWorkflowTask(m);
+                return null;
+            });
+        }
+        UpdateWait wait = awaitUpdate(namespaceId, runId, updateId, req.getWaitPolicy().getLifecycleStage(),
+                deadlineMs);
+        UpdateWorkflowExecutionResponse.Builder response = UpdateWorkflowExecutionResponse.newBuilder()
+                .setUpdateRef(wait.ref())
+                .setStage(Updates.stage(wait.update()));
+        if (wait.update().state == MutableState.UpdateInfo.COMPLETED) {
+            response.setOutcome(Updates.outcome(wait.update()));
+        }
+        return response.build();
+    }
+
+    public PollWorkflowExecutionUpdateResponse pollUpdate(String namespaceId, PollWorkflowExecutionUpdateRequest req,
+                                                          long deadlineMs) throws InterruptedException {
+        UpdateRef ref = req.getUpdateRef();
+        String runId = resolveRunId(namespaceId, ref.getWorkflowExecution());
+        UpdateWait wait = awaitUpdate(namespaceId, runId, ref.getUpdateId(), req.getWaitPolicy().getLifecycleStage(),
+                deadlineMs);
+        PollWorkflowExecutionUpdateResponse.Builder response = PollWorkflowExecutionUpdateResponse.newBuilder()
+                .setUpdateRef(wait.ref())
+                .setStage(Updates.stage(wait.update()));
+        if (wait.update().state == MutableState.UpdateInfo.COMPLETED) {
+            response.setOutcome(Updates.outcome(wait.update()));
+        }
+        return response.build();
+    }
+
+    private record UpdateWait(MutableState.UpdateInfo update, UpdateRef ref) {
+    }
+
+    // Returns at the wanted stage, or at the deadline with the stage reached so far; the SDK then polls again.
+    private UpdateWait awaitUpdate(String namespaceId, String runId, String updateId,
+                                   UpdateWorkflowExecutionLifecycleStage wanted, long deadlineMs)
+            throws InterruptedException {
+        String key = Notifier.runKey(namespaceId, runId);
+        while (true) {
+            long seen = notifier.version(key);
+            MutableState ms = loadForRead(namespaceId, runId);
+            MutableState.UpdateInfo u = ms.updates.get(updateId);
+            if (u == null) {
+                throw Errors.notFound("update " + updateId + " is not found");
+            }
+            long remaining = deadlineMs - System.currentTimeMillis();
+            if (Updates.reached(u, wanted) || remaining <= 0) {
+                return new UpdateWait(u, UpdateRef.newBuilder()
+                        .setWorkflowExecution(Ops.execution(ms))
+                        .setUpdateId(updateId)
+                        .build());
+            }
+            notifier.await(key, seen, Math.min(remaining, MAX_WAIT_STEP_MS));
         }
     }
 
     // ---------------------------------------------------------------- workflow tasks
 
     record WorkflowTaskStart(MutableState ms, TaskToken token, long startedEventId, long scheduledMs,
-                             long startedMs) {
+                             long startedMs, boolean sticky, List<Message> messages) {
     }
 
     // Called by matching inside the claim transaction; null when the task row is stale.
@@ -255,12 +442,12 @@ public final class HistoryEngine {
         MutableState ms = loaded.state();
         MutableState.WorkflowTaskInfo wt = ms.workflowTask;
         if (wt == null || wt.scheduledEventId != task.scheduledEventId() || wt.attempt != task.attempt()
-                || wt.startedEventId != 0) {
+                || wt.startedEventId != 0 || !task.taskQueue().equals(wt.taskQueue)) {
             return null;
         }
         Mutation m = new Mutation(tx, ms);
         wt.requestId = UUID.randomUUID().toString();
-        HistoryEvent started = add(m, HistoryEvent.newBuilder()
+        HistoryEvent started = ops.add(m, HistoryEvent.newBuilder()
                 .setEventType(EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED)
                 .setWorkflowTaskStartedEventAttributes(WorkflowTaskStartedEventAttributes.newBuilder()
                         .setScheduledEventId(wt.scheduledEventId)
@@ -268,30 +455,35 @@ public final class HistoryEngine {
                         .setRequestId(wt.requestId)));
         wt.startedEventId = started.getEventId();
         wt.startedMs = m.nowMs;
-        timer(m, ExecutionStore.TIMER_WORKFLOW_TASK_TIMEOUT, wt.scheduledEventId, null, wt.attempt,
+        List<Message> messages = Updates.deliver(ms, wt.scheduledEventId);
+        ops.timer(m, ExecutionStore.TIMER_WORKFLOW_TASK_TIMEOUT, wt.scheduledEventId, null, wt.attempt,
                 ms.workflowTaskTimeoutMs);
-        commit(m, loaded.dbVersion());
+        ops.commit(m, loaded.dbVersion());
         TaskToken token = new TaskToken(ExecutionStore.TASK_WORKFLOW, ms.namespaceId, ms.workflowId, ms.runId,
                 wt.scheduledEventId, wt.startedEventId, wt.attempt);
-        return new WorkflowTaskStart(ms, token, wt.startedEventId, wt.scheduledMs, wt.startedMs);
+        return new WorkflowTaskStart(ms, token, wt.startedEventId, wt.scheduledMs, wt.startedMs,
+                wt.sticky && ms.previousStartedEventId > 0, messages);
     }
 
-    // Reads the history after the start committed; no event can be appended while the task runs.
+    // Reads history after the start committed; no event is appended while the task runs. A sticky worker holds
+    // the workflow in its cache, so it only gets the events after its last completed task.
     PollWorkflowTaskQueueResponse workflowTaskResponse(WorkflowTaskStart start) {
         MutableState ms = start.ms();
-        List<HistoryEvent> events = db.read(tx -> store.readHistory(tx.connection(), ms.namespaceId, ms.runId, 1,
+        long from = start.sticky() ? ms.previousStartedEventId + 1 : 1;
+        List<HistoryEvent> events = db.read(tx -> store.readHistory(tx.connection(), ms.namespaceId, ms.runId, from,
                 start.startedEventId()));
         return PollWorkflowTaskQueueResponse.newBuilder()
                 .setTaskToken(start.token().toByteString())
-                .setWorkflowExecution(execution(ms))
+                .setWorkflowExecution(Ops.execution(ms))
                 .setWorkflowType(WorkflowType.newBuilder().setName(ms.workflowType))
                 .setPreviousStartedEventId(ms.previousStartedEventId)
                 .setStartedEventId(start.startedEventId())
                 .setAttempt(start.token().attempt())
                 .setHistory(History.newBuilder().addAllEvents(events))
-                .setWorkflowExecutionTaskQueue(normalQueue(ms.taskQueue))
+                .setWorkflowExecutionTaskQueue(Ops.normalQueue(ms.taskQueue))
                 .setScheduledTime(Timestamps.fromMillis(start.scheduledMs()))
                 .setStartedTime(Timestamps.fromMillis(start.startedMs()))
+                .addAllMessages(start.messages())
                 .build();
     }
 
@@ -299,15 +491,15 @@ public final class HistoryEngine {
         mutate(token.namespaceId(), token.runId(), m -> {
             MutableState ms = m.ms;
             MutableState.WorkflowTaskInfo wt = requireWorkflowTask(ms, token);
-            boolean closes = req.getCommandsList().stream().anyMatch(HistoryEngine::isCloseCommand);
-            if (closes && !ms.bufferedEvents.isEmpty()) {
-                // New events arrived while the worker decided to close; it must see them first.
+            boolean closes = req.getCommandsList().stream().anyMatch(Commands::isClose);
+            if (closes && (!ms.bufferedEvents.isEmpty() || Updates.hasUndelivered(ms))) {
+                // Signals or updates arrived while the worker decided to close; it must see them first.
                 failWorkflowTask(m, wt, WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND,
-                        Failure.newBuilder().setMessage("unhandled events arrived before the workflow closed")
-                                .build(), req.getIdentity());
+                        Failure.newBuilder().setMessage("unhandled events or updates arrived before the workflow"
+                                + " closed").build(), req.getIdentity());
                 return null;
             }
-            HistoryEvent completed = add(m, HistoryEvent.newBuilder()
+            HistoryEvent completed = ops.add(m, HistoryEvent.newBuilder()
                     .setEventType(EventType.EVENT_TYPE_WORKFLOW_TASK_COMPLETED)
                     .setWorkflowTaskCompletedEventAttributes(WorkflowTaskCompletedEventAttributes.newBuilder()
                             .setScheduledEventId(wt.scheduledEventId)
@@ -317,17 +509,31 @@ public final class HistoryEngine {
                             .setMeteringMetadata(req.getMeteringMetadata())));
             ms.previousStartedEventId = wt.startedEventId;
             ms.workflowTask = null;
+            if (req.hasStickyAttributes() && !req.getStickyAttributes().getWorkerTaskQueue().getName().isEmpty()) {
+                ms.stickyQueue = req.getStickyAttributes().getWorkerTaskQueue().getName();
+                long timeout = Ops.millis(req.getStickyAttributes().getScheduleToStartTimeout());
+                ms.stickyScheduleToStartMs = timeout > 0 ? timeout : DEFAULT_STICKY_SCHEDULE_TO_START_MS;
+            } else {
+                ms.stickyQueue = null;
+            }
+            Map<String, Message> messages = new LinkedHashMap<>();
+            req.getMessagesList().forEach(msg -> messages.put(msg.getId(), msg));
             boolean needsTask = false;
             for (Command command : req.getCommandsList()) {
                 if (!ms.isRunning()) {
                     break;
                 }
-                needsTask |= applyCommand(m, command, completed.getEventId(), req.getIdentity());
+                needsTask |= commands.apply(m, command, completed.getEventId(), req.getIdentity(), messages);
             }
             if (ms.isRunning()) {
-                needsTask |= flushBuffered(m) > 0;
+                for (Message message : messages.values()) {
+                    updates.process(m, message, completed.getEventId());
+                }
+                Updates.undeliver(ms);
+                needsTask |= ops.flushBuffered(m) > 0;
+                needsTask |= Updates.hasUndelivered(ms);
                 if (needsTask || req.getForceCreateNewWorkflowTask()) {
-                    scheduleWorkflowTask(m, 1, 0);
+                    ops.scheduleWorkflowTask(m, 1, 0);
                 }
             }
             return null;
@@ -344,7 +550,7 @@ public final class HistoryEngine {
 
     private void failWorkflowTask(Mutation m, MutableState.WorkflowTaskInfo wt, WorkflowTaskFailedCause cause,
                                   Failure failure, String identity) throws SQLException {
-        add(m, HistoryEvent.newBuilder()
+        ops.add(m, HistoryEvent.newBuilder()
                 .setEventType(EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED)
                 .setWorkflowTaskFailedEventAttributes(WorkflowTaskFailedEventAttributes.newBuilder()
                         .setScheduledEventId(wt.scheduledEventId)
@@ -352,9 +558,16 @@ public final class HistoryEngine {
                         .setCause(cause)
                         .setFailure(failure)
                         .setIdentity(identity)));
+        retryWorkflowTask(m, wt);
+    }
+
+    // The retry goes to the normal queue with full history: the worker that failed dropped its cached state.
+    private void retryWorkflowTask(Mutation m, MutableState.WorkflowTaskInfo wt) throws SQLException {
         m.ms.workflowTask = null;
-        flushBuffered(m);
-        scheduleWorkflowTask(m, wt.attempt + 1, workflowTaskRetryDelay(wt.attempt + 1));
+        m.ms.stickyQueue = null;
+        Updates.undeliver(m.ms);
+        ops.flushBuffered(m);
+        ops.scheduleWorkflowTask(m, wt.attempt + 1, workflowTaskRetryDelay(wt.attempt + 1));
     }
 
     private static long workflowTaskRetryDelay(int attempt) {
@@ -370,291 +583,7 @@ public final class HistoryEngine {
         return wt;
     }
 
-    private void scheduleWorkflowTask(Mutation m, int attempt, long delayMs) throws SQLException {
-        MutableState ms = m.ms;
-        HistoryEvent scheduled = add(m, HistoryEvent.newBuilder()
-                .setEventType(EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED)
-                .setWorkflowTaskScheduledEventAttributes(WorkflowTaskScheduledEventAttributes.newBuilder()
-                        .setTaskQueue(normalQueue(ms.taskQueue))
-                        .setStartToCloseTimeout(Durations.fromMillis(ms.workflowTaskTimeoutMs))
-                        .setAttempt(attempt)));
-        MutableState.WorkflowTaskInfo wt = new MutableState.WorkflowTaskInfo();
-        wt.scheduledEventId = scheduled.getEventId();
-        wt.attempt = attempt;
-        wt.taskQueue = ms.taskQueue;
-        wt.scheduledMs = m.nowMs + Math.max(0, delayMs);
-        ms.workflowTask = wt;
-        task(m, ms.taskQueue, ExecutionStore.TASK_WORKFLOW, wt.scheduledEventId, attempt, delayMs);
-    }
-
-    private void ensureWorkflowTask(Mutation m) throws SQLException {
-        if (m.ms.isRunning() && m.ms.workflowTask == null) {
-            scheduleWorkflowTask(m, 1, 0);
-        }
-    }
-
-    // ---------------------------------------------------------------- commands
-
-    // Returns true when the command added events the workflow must see in a new workflow task.
-    private boolean applyCommand(Mutation m, Command command, long completedEventId, String identity)
-            throws SQLException {
-        MutableState ms = m.ms;
-        CommandType type = command.getCommandType();
-        switch (type) {
-            case COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK -> {
-                scheduleActivity(m, command.getScheduleActivityTaskCommandAttributes(), completedEventId);
-                return false;
-            }
-            case COMMAND_TYPE_START_TIMER -> {
-                var attrs = command.getStartTimerCommandAttributes();
-                if (ms.timers.containsKey(attrs.getTimerId())) {
-                    throw Errors.invalidArgument("timer " + attrs.getTimerId() + " is already started");
-                }
-                HistoryEvent started = add(m, HistoryEvent.newBuilder()
-                        .setEventType(EventType.EVENT_TYPE_TIMER_STARTED)
-                        .setTimerStartedEventAttributes(TimerStartedEventAttributes.newBuilder()
-                                .setTimerId(attrs.getTimerId())
-                                .setStartToFireTimeout(attrs.getStartToFireTimeout())
-                                .setWorkflowTaskCompletedEventId(completedEventId)));
-                MutableState.TimerInfo ti = new MutableState.TimerInfo();
-                ti.timerId = attrs.getTimerId();
-                ti.startedEventId = started.getEventId();
-                long delay = millis(attrs.getStartToFireTimeout());
-                ti.fireMs = m.nowMs + delay;
-                ms.timers.put(ti.timerId, ti);
-                timer(m, ExecutionStore.TIMER_USER, ti.startedEventId, ti.timerId, 0, delay);
-                return false;
-            }
-            case COMMAND_TYPE_CANCEL_TIMER -> {
-                var attrs = command.getCancelTimerCommandAttributes();
-                MutableState.TimerInfo ti = ms.timers.remove(attrs.getTimerId());
-                if (ti == null) {
-                    throw Errors.invalidArgument("timer " + attrs.getTimerId() + " is not pending");
-                }
-                add(m, HistoryEvent.newBuilder()
-                        .setEventType(EventType.EVENT_TYPE_TIMER_CANCELED)
-                        .setTimerCanceledEventAttributes(TimerCanceledEventAttributes.newBuilder()
-                                .setTimerId(ti.timerId)
-                                .setStartedEventId(ti.startedEventId)
-                                .setWorkflowTaskCompletedEventId(completedEventId)
-                                .setIdentity(identity)));
-                return false;
-            }
-            case COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK -> {
-                long scheduledId = command.getRequestCancelActivityTaskCommandAttributes().getScheduledEventId();
-                MutableState.ActivityInfo ai = ms.activities.get(scheduledId);
-                if (ai == null) {
-                    throw Errors.invalidArgument("activity " + scheduledId + " is not pending");
-                }
-                HistoryEvent requested = add(m, HistoryEvent.newBuilder()
-                        .setEventType(EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED)
-                        .setActivityTaskCancelRequestedEventAttributes(
-                                ActivityTaskCancelRequestedEventAttributes.newBuilder()
-                                        .setScheduledEventId(scheduledId)
-                                        .setWorkflowTaskCompletedEventId(completedEventId)));
-                ai.cancelRequested = true;
-                ai.cancelRequestedEventId = requested.getEventId();
-                if (ai.startedMs == 0) {
-                    ms.activities.remove(scheduledId);
-                    add(m, HistoryEvent.newBuilder()
-                            .setEventType(EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED)
-                            .setActivityTaskCanceledEventAttributes(ActivityTaskCanceledEventAttributes.newBuilder()
-                                    .setScheduledEventId(scheduledId)
-                                    .setLatestCancelRequestedEventId(requested.getEventId())
-                                    .setIdentity(identity)));
-                    return true;
-                }
-                return false;
-            }
-            case COMMAND_TYPE_RECORD_MARKER -> {
-                var attrs = command.getRecordMarkerCommandAttributes();
-                MarkerRecordedEventAttributes.Builder marker = MarkerRecordedEventAttributes.newBuilder()
-                        .setMarkerName(attrs.getMarkerName())
-                        .putAllDetails(attrs.getDetailsMap())
-                        .setWorkflowTaskCompletedEventId(completedEventId)
-                        .setHeader(attrs.getHeader());
-                if (attrs.hasFailure()) {
-                    marker.setFailure(attrs.getFailure());
-                }
-                add(m, HistoryEvent.newBuilder()
-                        .setEventType(EventType.EVENT_TYPE_MARKER_RECORDED)
-                        .setMarkerRecordedEventAttributes(marker));
-                return false;
-            }
-            case COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES -> {
-                SearchAttributes attrs = command.getUpsertWorkflowSearchAttributesCommandAttributes()
-                        .getSearchAttributes();
-                add(m, HistoryEvent.newBuilder()
-                        .setEventType(EventType.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES)
-                        .setUpsertWorkflowSearchAttributesEventAttributes(
-                                UpsertWorkflowSearchAttributesEventAttributes.newBuilder()
-                                        .setWorkflowTaskCompletedEventId(completedEventId)
-                                        .setSearchAttributes(attrs)));
-                attrs.getIndexedFieldsMap().forEach((k, v) -> ms.searchAttributes.put(k, v.toByteArray()));
-                return false;
-            }
-            case COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES -> {
-                Memo memo = command.getModifyWorkflowPropertiesCommandAttributes().getUpsertedMemo();
-                add(m, HistoryEvent.newBuilder()
-                        .setEventType(EventType.EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED)
-                        .setWorkflowPropertiesModifiedEventAttributes(
-                                WorkflowPropertiesModifiedEventAttributes.newBuilder()
-                                        .setWorkflowTaskCompletedEventId(completedEventId)
-                                        .setUpsertedMemo(memo)));
-                memo.getFieldsMap().forEach((k, v) -> ms.memo.put(k, v.toByteArray()));
-                return false;
-            }
-            case COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION -> {
-                add(m, HistoryEvent.newBuilder()
-                        .setEventType(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
-                        .setWorkflowExecutionCompletedEventAttributes(
-                                WorkflowExecutionCompletedEventAttributes.newBuilder()
-                                        .setResult(command.getCompleteWorkflowExecutionCommandAttributes()
-                                                .getResult())
-                                        .setWorkflowTaskCompletedEventId(completedEventId)));
-                close(m, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED);
-                return false;
-            }
-            case COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION -> {
-                add(m, HistoryEvent.newBuilder()
-                        .setEventType(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED)
-                        .setWorkflowExecutionFailedEventAttributes(WorkflowExecutionFailedEventAttributes.newBuilder()
-                                .setFailure(command.getFailWorkflowExecutionCommandAttributes().getFailure())
-                                .setRetryState(RetryState.RETRY_STATE_RETRY_POLICY_NOT_SET)
-                                .setWorkflowTaskCompletedEventId(completedEventId)));
-                close(m, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_FAILED);
-                return false;
-            }
-            case COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION -> {
-                add(m, HistoryEvent.newBuilder()
-                        .setEventType(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED)
-                        .setWorkflowExecutionCanceledEventAttributes(
-                                WorkflowExecutionCanceledEventAttributes.newBuilder()
-                                        .setDetails(command.getCancelWorkflowExecutionCommandAttributes()
-                                                .getDetails())
-                                        .setWorkflowTaskCompletedEventId(completedEventId)));
-                close(m, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_CANCELED);
-                return false;
-            }
-            default -> throw Errors.unimplemented("command " + type + " is not supported yet");
-        }
-    }
-
-    private static boolean isCloseCommand(Command command) {
-        return switch (command.getCommandType()) {
-            case COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
-                 COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION, COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION -> true;
-            default -> false;
-        };
-    }
-
-    private void close(Mutation m, WorkflowExecutionStatus status) {
-        MutableState ms = m.ms;
-        ms.status = status.getNumber();
-        ms.closeMs = m.nowMs;
-        ms.workflowTask = null;
-        ms.activities.clear();
-        ms.timers.clear();
-        ms.bufferedEvents.clear();
-        m.closed = true;
-    }
-
     // ---------------------------------------------------------------- activities
-
-    private void scheduleActivity(Mutation m, ScheduleActivityTaskCommandAttributes a, long completedEventId)
-            throws SQLException {
-        MutableState ms = m.ms;
-        if (a.getActivityId().isEmpty() || a.getActivityType().getName().isEmpty()) {
-            throw Errors.invalidArgument("activity id and type are required");
-        }
-        for (MutableState.ActivityInfo pending : ms.activities.values()) {
-            if (pending.activityId.equals(a.getActivityId())) {
-                throw Errors.invalidArgument("activity id " + a.getActivityId() + " is already pending");
-            }
-        }
-        long scheduleToClose = millis(a.getScheduleToCloseTimeout());
-        long startToClose = millis(a.getStartToCloseTimeout());
-        long scheduleToStart = millis(a.getScheduleToStartTimeout());
-        long heartbeat = millis(a.getHeartbeatTimeout());
-        if (scheduleToClose <= 0 && startToClose <= 0) {
-            throw Errors.invalidArgument("activity needs a schedule-to-close or start-to-close timeout");
-        }
-        if (scheduleToClose <= 0) {
-            scheduleToClose = ms.runTimeoutMs;
-        }
-        if (startToClose <= 0 || (scheduleToClose > 0 && startToClose > scheduleToClose)) {
-            startToClose = scheduleToClose;
-        }
-        if (scheduleToStart <= 0 || (scheduleToClose > 0 && scheduleToStart > scheduleToClose)) {
-            scheduleToStart = scheduleToClose;
-        }
-        if (heartbeat > startToClose) {
-            heartbeat = startToClose;
-        }
-        RetryPolicy rp = a.getRetryPolicy();
-        long initial = rp.hasInitialInterval() && millis(rp.getInitialInterval()) > 0
-                ? millis(rp.getInitialInterval()) : 1000;
-        double coefficient = rp.getBackoffCoefficient() >= 1 ? rp.getBackoffCoefficient() : 2.0;
-        long maxInterval = rp.hasMaximumInterval() && millis(rp.getMaximumInterval()) > 0
-                ? millis(rp.getMaximumInterval()) : 100 * initial;
-        RetryPolicy resolved = RetryPolicy.newBuilder()
-                .setInitialInterval(Durations.fromMillis(initial))
-                .setBackoffCoefficient(coefficient)
-                .setMaximumInterval(Durations.fromMillis(maxInterval))
-                .setMaximumAttempts(rp.getMaximumAttempts())
-                .addAllNonRetryableErrorTypes(rp.getNonRetryableErrorTypesList())
-                .build();
-        String queue = a.getTaskQueue().getName().isEmpty() ? ms.taskQueue : a.getTaskQueue().getName();
-        ActivityTaskScheduledEventAttributes attrs = ActivityTaskScheduledEventAttributes.newBuilder()
-                .setActivityId(a.getActivityId())
-                .setActivityType(a.getActivityType())
-                .setTaskQueue(normalQueue(queue))
-                .setHeader(a.getHeader())
-                .setInput(a.getInput())
-                .setScheduleToCloseTimeout(Durations.fromMillis(scheduleToClose))
-                .setScheduleToStartTimeout(Durations.fromMillis(scheduleToStart))
-                .setStartToCloseTimeout(Durations.fromMillis(startToClose))
-                .setHeartbeatTimeout(Durations.fromMillis(heartbeat))
-                .setWorkflowTaskCompletedEventId(completedEventId)
-                .setRetryPolicy(resolved)
-                .setPriority(a.getPriority())
-                .build();
-        HistoryEvent scheduled = add(m, HistoryEvent.newBuilder()
-                .setEventType(EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED)
-                .setActivityTaskScheduledEventAttributes(attrs));
-
-        MutableState.ActivityInfo ai = new MutableState.ActivityInfo();
-        ai.scheduledEventId = scheduled.getEventId();
-        ai.activityId = a.getActivityId();
-        ai.activityType = a.getActivityType().getName();
-        ai.taskQueue = queue;
-        ai.firstScheduledMs = m.nowMs;
-        ai.scheduledMs = m.nowMs;
-        ai.scheduleToCloseMs = scheduleToClose;
-        ai.scheduleToStartMs = scheduleToStart;
-        ai.startToCloseMs = startToClose;
-        ai.heartbeatTimeoutMs = heartbeat;
-        ai.initialIntervalMs = initial;
-        ai.backoffCoefficient = coefficient;
-        ai.maximumIntervalMs = maxInterval;
-        ai.maximumAttempts = rp.getMaximumAttempts();
-        ai.nonRetryableErrorTypes.addAll(rp.getNonRetryableErrorTypesList());
-        ai.scheduledAttributes = attrs.toByteArray();
-        ms.activities.put(ai.scheduledEventId, ai);
-        dispatchActivity(m, ai);
-        if (scheduleToClose > 0) {
-            timer(m, ExecutionStore.TIMER_ACTIVITY_TIMEOUT, ai.scheduledEventId,
-                    TimeoutType.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE.name(), 0, scheduleToClose);
-        }
-    }
-
-    private void dispatchActivity(Mutation m, MutableState.ActivityInfo ai) throws SQLException {
-        task(m, ai.taskQueue, ExecutionStore.TASK_ACTIVITY, ai.scheduledEventId, ai.attempt, 0);
-        if (ai.scheduleToStartMs > 0 && ai.scheduleToStartMs != ai.scheduleToCloseMs) {
-            timer(m, ExecutionStore.TIMER_ACTIVITY_TIMEOUT, ai.scheduledEventId,
-                    TimeoutType.TIMEOUT_TYPE_SCHEDULE_TO_START.name(), ai.attempt, ai.scheduleToStartMs);
-        }
-    }
 
     // Called by matching inside the claim transaction; null when the task row is stale.
     PollActivityTaskQueueResponse recordActivityTaskStarted(Tx tx, ExecutionStore.TaskRow task, String identity,
@@ -673,13 +602,13 @@ public final class HistoryEngine {
         ai.startedIdentity = identity;
         ai.requestId = UUID.randomUUID().toString();
         ai.lastHeartbeatMs = 0;
-        timer(m, ExecutionStore.TIMER_ACTIVITY_TIMEOUT, ai.scheduledEventId,
+        ops.timer(m, ExecutionStore.TIMER_ACTIVITY_TIMEOUT, ai.scheduledEventId,
                 TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE.name(), ai.attempt, ai.startToCloseMs);
         if (ai.heartbeatTimeoutMs > 0) {
-            timer(m, ExecutionStore.TIMER_ACTIVITY_TIMEOUT, ai.scheduledEventId,
+            ops.timer(m, ExecutionStore.TIMER_ACTIVITY_TIMEOUT, ai.scheduledEventId,
                     TimeoutType.TIMEOUT_TYPE_HEARTBEAT.name(), ai.attempt, ai.heartbeatTimeoutMs);
         }
-        commit(m, loaded.dbVersion());
+        ops.commit(m, loaded.dbVersion());
 
         ActivityTaskScheduledEventAttributes attrs = parseScheduled(ai);
         PollActivityTaskQueueResponse.Builder response = PollActivityTaskQueueResponse.newBuilder()
@@ -687,7 +616,7 @@ public final class HistoryEngine {
                         ai.scheduledEventId, 0, ai.attempt).toByteString())
                 .setWorkflowNamespace(namespaceName)
                 .setWorkflowType(WorkflowType.newBuilder().setName(ms.workflowType))
-                .setWorkflowExecution(execution(ms))
+                .setWorkflowExecution(Ops.execution(ms))
                 .setActivityType(ActivityType.newBuilder().setName(ai.activityType))
                 .setActivityId(ai.activityId)
                 .setHeader(attrs.getHeader())
@@ -784,7 +713,7 @@ public final class HistoryEngine {
         ai.startedIdentity = null;
         ai.requestId = null;
         ai.lastFailure = failure.toByteArray();
-        timer(m, ExecutionStore.TIMER_ACTIVITY_RETRY, ai.scheduledEventId, null, ai.attempt, delayMs);
+        ops.timer(m, ExecutionStore.TIMER_ACTIVITY_RETRY, ai.scheduledEventId, null, ai.attempt, delayMs);
     }
 
     private record RetryDecision(RetryState state, long delayMs) {
@@ -803,7 +732,7 @@ public final class HistoryEngine {
         long delay = (long) Math.min(ai.maximumIntervalMs,
                 ai.initialIntervalMs * Math.pow(ai.backoffCoefficient, ai.attempt - 1));
         if (failure.hasApplicationFailureInfo() && failure.getApplicationFailureInfo().hasNextRetryDelay()) {
-            delay = millis(failure.getApplicationFailureInfo().getNextRetryDelay());
+            delay = Ops.millis(failure.getApplicationFailureInfo().getNextRetryDelay());
         }
         if (ai.scheduleToCloseMs > 0 && nowMs + delay >= ai.firstScheduledMs + ai.scheduleToCloseMs) {
             return new RetryDecision(RetryState.RETRY_STATE_TIMEOUT, 0);
@@ -832,17 +761,17 @@ public final class HistoryEngine {
         }
         if (ms.workflowTaskStarted()) {
             if (started != null) {
-                buffer(m, started);
+                ops.buffer(m, started);
             }
-            buffer(m, close.apply(started != null ? STARTED_IS_PREVIOUS : 0));
+            ops.buffer(m, close.apply(started != null ? Ops.STARTED_IS_PREVIOUS : 0));
             return;
         }
-        long startedId = started != null ? add(m, started).getEventId() : 0;
-        add(m, close.apply(startedId));
-        ensureWorkflowTask(m);
+        long startedId = started != null ? ops.add(m, started).getEventId() : 0;
+        ops.add(m, close.apply(startedId));
+        ops.ensureWorkflowTask(m);
     }
 
-    // ---------------------------------------------------------------- timers
+    // ---------------------------------------------------------------- timers and outbox
 
     void fireTimer(Tx tx, ExecutionStore.TimerRow row) throws SQLException {
         ExecutionStore.Loaded loaded = store.load(tx, row.namespaceId(), row.runId(), true);
@@ -856,10 +785,15 @@ public final class HistoryEngine {
             case ExecutionStore.TIMER_ACTIVITY_RETRY -> fireActivityRetry(m, row);
             case ExecutionStore.TIMER_WORKFLOW_TASK_TIMEOUT -> fireWorkflowTaskTimeout(m, row);
             case ExecutionStore.TIMER_WORKFLOW_RUN_TIMEOUT -> fireRunTimeout(m);
+            case ExecutionStore.TIMER_START_CHILD -> cross.startChild(m, row);
+            case ExecutionStore.TIMER_CHILD_CLOSED -> cross.childClosed(m, row);
+            case ExecutionStore.TIMER_SIGNAL_EXTERNAL -> cross.signalExternal(m, row);
+            case ExecutionStore.TIMER_CANCEL_EXTERNAL -> cross.cancelExternal(m, row);
+            case ExecutionStore.TIMER_PARENT_CLOSE_POLICY -> cross.parentClosePolicy(m, row);
             default -> false;
         };
         if (changed) {
-            commit(m, loaded.dbVersion());
+            ops.commit(m, loaded.dbVersion());
         }
     }
 
@@ -869,7 +803,7 @@ public final class HistoryEngine {
             return false;
         }
         m.ms.timers.remove(ti.timerId);
-        addOrBuffer(m, HistoryEvent.newBuilder()
+        ops.addOrBuffer(m, HistoryEvent.newBuilder()
                 .setEventType(EventType.EVENT_TYPE_TIMER_FIRED)
                 .setTimerFiredEventAttributes(TimerFiredEventAttributes.newBuilder()
                         .setTimerId(ti.timerId)
@@ -883,7 +817,7 @@ public final class HistoryEngine {
             return false;
         }
         ai.scheduledMs = m.nowMs;
-        dispatchActivity(m, ai);
+        Commands.dispatchActivity(ops, m, ai);
         return true;
     }
 
@@ -911,7 +845,7 @@ public final class HistoryEngine {
                 long last = Math.max(ai.lastHeartbeatMs, ai.startedMs);
                 long remaining = last + ai.heartbeatTimeoutMs - m.nowMs;
                 if (remaining > 0) {
-                    timer(m, ExecutionStore.TIMER_ACTIVITY_TIMEOUT, ai.scheduledEventId, type.name(), ai.attempt,
+                    ops.timer(m, ExecutionStore.TIMER_ACTIVITY_TIMEOUT, ai.scheduledEventId, type.name(), ai.attempt,
                             remaining);
                     return true;
                 }
@@ -962,30 +896,38 @@ public final class HistoryEngine {
 
     private boolean fireWorkflowTaskTimeout(Mutation m, ExecutionStore.TimerRow row) throws SQLException {
         MutableState.WorkflowTaskInfo wt = m.ms.workflowTask;
-        if (wt == null || wt.scheduledEventId != row.refId() || wt.attempt != row.attempt()
-                || wt.startedEventId == 0) {
+        if (wt == null || wt.scheduledEventId != row.refId() || wt.attempt != row.attempt()) {
             return false;
         }
-        add(m, HistoryEvent.newBuilder()
+        if (Ops.STICKY_SCHEDULE_TO_START.equals(row.refText())) {
+            // The sticky worker did not pick the task up; any worker may take it from the normal queue.
+            if (!wt.sticky || wt.startedEventId != 0) {
+                return false;
+            }
+            ops.resetSticky(m);
+            return true;
+        }
+        if (wt.startedEventId == 0) {
+            return false;
+        }
+        ops.add(m, HistoryEvent.newBuilder()
                 .setEventType(EventType.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT)
                 .setWorkflowTaskTimedOutEventAttributes(WorkflowTaskTimedOutEventAttributes.newBuilder()
                         .setScheduledEventId(wt.scheduledEventId)
                         .setStartedEventId(wt.startedEventId)
                         .setTimeoutType(TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE)));
-        m.ms.workflowTask = null;
-        flushBuffered(m);
-        scheduleWorkflowTask(m, wt.attempt + 1, workflowTaskRetryDelay(wt.attempt + 1));
+        retryWorkflowTask(m, wt);
         return true;
     }
 
     private boolean fireRunTimeout(Mutation m) throws SQLException {
         m.ms.workflowTask = null;
-        flushBuffered(m);
-        add(m, HistoryEvent.newBuilder()
+        ops.flushBuffered(m);
+        ops.add(m, HistoryEvent.newBuilder()
                 .setEventType(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT)
                 .setWorkflowExecutionTimedOutEventAttributes(WorkflowExecutionTimedOutEventAttributes.newBuilder()
                         .setRetryState(RetryState.RETRY_STATE_TIMEOUT)));
-        close(m, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TIMED_OUT);
+        ops.close(m, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TIMED_OUT);
         return true;
     }
 
@@ -1000,13 +942,7 @@ public final class HistoryEngine {
         long fromEventId = req.getNextPageToken().isEmpty() ? 1 : decodePageToken(req.getNextPageToken());
         while (true) {
             long seen = notifier.version(key);
-            MutableState ms = db.read(tx -> {
-                ExecutionStore.Loaded l = store.load(tx, namespaceId, runId, false);
-                return l == null ? null : l.state();
-            });
-            if (ms == null) {
-                throw Errors.notFound("workflow execution " + runId + " is not found");
-            }
+            MutableState ms = loadForRead(namespaceId, runId);
             long lastEventId = ms.nextEventId - 1;
             if (closeOnly) {
                 if (!ms.isRunning()) {
@@ -1030,7 +966,7 @@ public final class HistoryEngine {
                         .setNextPageToken(encodePageToken(fromEventId))
                         .build();
             }
-            notifier.await(key, seen, Math.min(remaining, 1000));
+            notifier.await(key, seen, Math.min(remaining, MAX_WAIT_STEP_MS));
         }
     }
 
@@ -1048,16 +984,9 @@ public final class HistoryEngine {
     }
 
     public DescribeWorkflowExecutionResponse describe(String namespaceId, WorkflowExecution execution) {
-        String runId = resolveRunId(namespaceId, execution);
-        MutableState ms = db.read(tx -> {
-            ExecutionStore.Loaded l = store.load(tx, namespaceId, runId, false);
-            return l == null ? null : l.state();
-        });
-        if (ms == null) {
-            throw Errors.notFound("workflow execution " + runId + " is not found");
-        }
+        MutableState ms = loadForRead(namespaceId, resolveRunId(namespaceId, execution));
         WorkflowExecutionInfo.Builder info = WorkflowExecutionInfo.newBuilder()
-                .setExecution(execution(ms))
+                .setExecution(Ops.execution(ms))
                 .setType(WorkflowType.newBuilder().setName(ms.workflowType))
                 .setStartTime(Timestamps.fromMillis(ms.startMs))
                 .setExecutionTime(Timestamps.fromMillis(ms.startMs))
@@ -1071,9 +1000,18 @@ public final class HistoryEngine {
         if (ms.closeMs > 0) {
             info.setCloseTime(Timestamps.fromMillis(ms.closeMs));
         }
+        if (ms.parentRunId != null) {
+            info.setParentNamespaceId(ms.parentNamespaceId)
+                    .setParentExecution(WorkflowExecution.newBuilder()
+                            .setWorkflowId(ms.parentWorkflowId).setRunId(ms.parentRunId));
+        }
+        if (ms.rootRunId != null) {
+            info.setRootExecution(WorkflowExecution.newBuilder()
+                    .setWorkflowId(ms.rootWorkflowId).setRunId(ms.rootRunId));
+        }
         DescribeWorkflowExecutionResponse.Builder response = DescribeWorkflowExecutionResponse.newBuilder()
                 .setExecutionConfig(WorkflowExecutionConfig.newBuilder()
-                        .setTaskQueue(normalQueue(ms.taskQueue))
+                        .setTaskQueue(Ops.normalQueue(ms.taskQueue))
                         .setWorkflowRunTimeout(Durations.fromMillis(ms.runTimeoutMs))
                         .setWorkflowExecutionTimeout(Durations.fromMillis(ms.executionTimeoutMs))
                         .setDefaultWorkflowTaskTimeout(Durations.fromMillis(ms.workflowTaskTimeoutMs)))
@@ -1103,6 +1041,14 @@ public final class HistoryEngine {
             }
             response.addPendingActivities(pending);
         }
+        for (MutableState.ChildInfo ci : ms.children.values()) {
+            response.addPendingChildren(PendingChildExecutionInfo.newBuilder()
+                    .setWorkflowId(ci.workflowId)
+                    .setRunId(ci.runId == null ? "" : ci.runId)
+                    .setWorkflowTypeName(ci.workflowType)
+                    .setInitiatedId(ci.initiatedEventId)
+                    .setParentClosePolicy(ParentClosePolicy.forNumber(ci.parentClosePolicy)));
+        }
         return response.build();
     }
 
@@ -1118,6 +1064,17 @@ public final class HistoryEngine {
         return current.runId();
     }
 
+    private MutableState loadForRead(String namespaceId, String runId) {
+        MutableState ms = db.read(tx -> {
+            ExecutionStore.Loaded l = store.load(tx, namespaceId, runId, false);
+            return l == null ? null : l.state();
+        });
+        if (ms == null) {
+            throw Errors.notFound("workflow execution " + runId + " is not found");
+        }
+        return ms;
+    }
+
     // ---------------------------------------------------------------- mutation plumbing
 
     @FunctionalInterface
@@ -1125,142 +1082,22 @@ public final class HistoryEngine {
         T apply(Mutation m) throws SQLException;
     }
 
-    @FunctionalInterface
-    interface TimerHint {
-        void timerAdded(long delayMs);
-    }
-
     private <T> T mutate(String namespaceId, String runId, MutationFn<T> fn) {
-        return db.inTx(tx -> {
-            ExecutionStore.Loaded loaded = store.load(tx, namespaceId, runId, true);
-            if (loaded == null) {
-                throw Errors.notFound("workflow execution " + runId + " is not found");
-            }
-            Mutation m = new Mutation(tx, loaded.state());
-            T result = fn.apply(m);
-            commit(m, loaded.dbVersion());
-            return result;
-        });
+        return db.inTx(tx -> mutateInTx(tx, namespaceId, runId, fn));
     }
 
-    private void commit(Mutation m, long dbVersion) throws SQLException {
-        store.appendHistory(m.tx, m.ms.namespaceId, m.ms.runId, m.events);
-        store.update(m.tx, m.ms, dbVersion);
-        if (m.closed) {
-            store.updateCurrentStatus(m.tx, m.ms);
+    private <T> T mutateInTx(Tx tx, String namespaceId, String runId, MutationFn<T> fn) throws SQLException {
+        ExecutionStore.Loaded loaded = store.load(tx, namespaceId, runId, true);
+        if (loaded == null) {
+            throw Errors.notFound("workflow execution " + runId + " is not found");
         }
-        afterCommit(m);
-    }
-
-    private void afterCommit(Mutation m) {
-        String runKey = Notifier.runKey(m.ms.namespaceId, m.ms.runId);
-        List<String> keys = new java.util.ArrayList<>(m.wakeKeys);
-        long timerMs = m.earliestTimerMs;
-        m.tx.afterCommit(() -> {
-            notifier.signal(runKey);
-            keys.forEach(notifier::signal);
-            if (timerMs != Long.MAX_VALUE) {
-                timerHint.timerAdded(timerMs);
-            }
-        });
-    }
-
-    private HistoryEvent add(Mutation m, HistoryEvent.Builder event) {
-        MutableState ms = m.ms;
-        event.setEventId(ms.nextEventId++);
-        if (!event.hasEventTime()) {
-            event.setEventTime(Timestamps.fromMillis(m.nowMs));
-        }
-        HistoryEvent built = event.build();
-        m.events.add(built);
-        return built;
-    }
-
-    private void addOrBuffer(Mutation m, HistoryEvent.Builder event) throws SQLException {
-        if (m.ms.workflowTaskStarted()) {
-            buffer(m, event);
-        } else {
-            add(m, event);
-            ensureWorkflowTask(m);
-        }
-    }
-
-    private void buffer(Mutation m, HistoryEvent.Builder event) {
-        event.setEventTime(Timestamps.fromMillis(m.nowMs));
-        m.ms.bufferedEvents.add(event.build().toByteArray());
-    }
-
-    private int flushBuffered(Mutation m) {
-        List<byte[]> buffered = m.ms.bufferedEvents;
-        int count = buffered.size();
-        for (byte[] bytes : buffered) {
-            HistoryEvent.Builder event;
-            try {
-                event = HistoryEvent.parseFrom(bytes).toBuilder();
-            } catch (InvalidProtocolBufferException e) {
-                throw new IllegalStateException("corrupt buffered event", e);
-            }
-            long previousId = m.ms.nextEventId - 1;
-            switch (event.getEventType()) {
-                case EVENT_TYPE_ACTIVITY_TASK_COMPLETED -> {
-                    if (event.getActivityTaskCompletedEventAttributes().getStartedEventId() == STARTED_IS_PREVIOUS) {
-                        event.getActivityTaskCompletedEventAttributesBuilder().setStartedEventId(previousId);
-                    }
-                }
-                case EVENT_TYPE_ACTIVITY_TASK_FAILED -> {
-                    if (event.getActivityTaskFailedEventAttributes().getStartedEventId() == STARTED_IS_PREVIOUS) {
-                        event.getActivityTaskFailedEventAttributesBuilder().setStartedEventId(previousId);
-                    }
-                }
-                case EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT -> {
-                    if (event.getActivityTaskTimedOutEventAttributes().getStartedEventId() == STARTED_IS_PREVIOUS) {
-                        event.getActivityTaskTimedOutEventAttributesBuilder().setStartedEventId(previousId);
-                    }
-                }
-                case EVENT_TYPE_ACTIVITY_TASK_CANCELED -> {
-                    if (event.getActivityTaskCanceledEventAttributes().getStartedEventId() == STARTED_IS_PREVIOUS) {
-                        event.getActivityTaskCanceledEventAttributesBuilder().setStartedEventId(previousId);
-                    }
-                }
-                default -> {
-                }
-            }
-            add(m, event);
-        }
-        buffered.clear();
-        return count;
-    }
-
-    private void task(Mutation m, String queue, int kind, long scheduledEventId, int attempt, long delayMs)
-            throws SQLException {
-        store.insertTask(m.tx, m.ms.namespaceId, queue, kind, m.ms.workflowId, m.ms.runId, scheduledEventId, attempt,
-                m.ms.buildId, delayMs);
-        m.wakeKeys.add(Notifier.queueKey(m.ms.namespaceId, queue, kind));
-        if (delayMs > 0) {
-            // Delayed tasks become visible without a commit; poll loops cap their waits so they see them.
-            m.earliestTimerMs = Math.min(m.earliestTimerMs, delayMs);
-        }
-    }
-
-    private void timer(Mutation m, int kind, long refId, String refText, int attempt, long delayMs)
-            throws SQLException {
-        store.insertTimer(m.tx, m.ms, kind, refId, refText, attempt, delayMs);
-        m.earliestTimerMs = Math.min(m.earliestTimerMs, Math.max(0, delayMs));
+        Mutation m = new Mutation(tx, loaded.state());
+        T result = fn.apply(m);
+        ops.commit(m, loaded.dbVersion());
+        return result;
     }
 
     // ---------------------------------------------------------------- helpers
-
-    static TaskQueue normalQueue(String name) {
-        return TaskQueue.newBuilder().setName(name).setKind(TaskQueueKind.TASK_QUEUE_KIND_NORMAL).build();
-    }
-
-    static WorkflowExecution execution(MutableState ms) {
-        return WorkflowExecution.newBuilder().setWorkflowId(ms.workflowId).setRunId(ms.runId).build();
-    }
-
-    static long millis(com.google.protobuf.Duration duration) {
-        return duration == null ? 0 : Durations.toMillis(duration);
-    }
 
     private static ByteString encodePageToken(long nextEventId) {
         return ByteString.copyFrom(ByteBuffer.allocate(8).putLong(nextEventId).array());
@@ -1297,8 +1134,8 @@ public final class HistoryEngine {
         }
     }
 
-    private static Map<String, Payload> payloadMap(Map<String, byte[]> raw) {
-        Map<String, Payload> out = new java.util.TreeMap<>();
+    static Map<String, Payload> payloadMap(Map<String, byte[]> raw) {
+        Map<String, Payload> out = new TreeMap<>();
         raw.forEach((k, v) -> {
             try {
                 out.put(k, Payload.parseFrom(v));

@@ -40,12 +40,24 @@ import java.util.List;
 final class ExecutionStore {
     static final int TASK_WORKFLOW = 1;
     static final int TASK_ACTIVITY = 2;
+    static final int TASK_QUERY = 3;
 
     static final int TIMER_USER = 1;
     static final int TIMER_ACTIVITY_TIMEOUT = 2;
     static final int TIMER_ACTIVITY_RETRY = 3;
     static final int TIMER_WORKFLOW_TASK_TIMEOUT = 4;
     static final int TIMER_WORKFLOW_RUN_TIMEOUT = 5;
+    // Outbox kinds: due at once, they carry effects on other executions out of the originating transaction.
+    static final int TIMER_START_CHILD = 6;
+    static final int TIMER_CHILD_CLOSED = 7;
+    static final int TIMER_SIGNAL_EXTERNAL = 8;
+    static final int TIMER_CANCEL_EXTERNAL = 9;
+    static final int TIMER_PARENT_CLOSE_POLICY = 10;
+
+    static final int QUERY_PENDING = 0;
+    static final int QUERY_DISPATCHED = 1;
+    static final int QUERY_ANSWERED = 2;
+    static final int QUERY_FAILED = 3;
 
     private static final ObjectMapper JSON = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -62,6 +74,9 @@ final class ExecutionStore {
 
     record TimerRow(long id, String namespaceId, String workflowId, String runId, int kind, long refId,
                     String refText, int attempt) {
+    }
+
+    record QueryRow(long id, String namespaceId, String runId, int state, byte[] request, byte[] result) {
     }
 
     Loaded load(Tx tx, String namespaceId, String runId, boolean forUpdate) throws SQLException {
@@ -232,20 +247,25 @@ final class ExecutionStore {
 
     // Locks and deletes the oldest visible task of a queue; concurrent claimers skip it on Postgres.
     TaskRow claimTask(Tx tx, String namespaceId, String taskQueue, int kind) throws SQLException {
-        String sql = "SELECT id, workflow_id, run_id, scheduled_event_id, attempt FROM wf_tasks"
-                + " WHERE namespace_id = ? AND task_queue = ? AND kind = ? AND visible_ms <= "
+        return claimTask(tx, namespaceId, taskQueue, kind, kind);
+    }
+
+    TaskRow claimTask(Tx tx, String namespaceId, String taskQueue, int kind, int otherKind) throws SQLException {
+        String sql = "SELECT id, kind, workflow_id, run_id, scheduled_event_id, attempt FROM wf_tasks"
+                + " WHERE namespace_id = ? AND task_queue = ? AND kind IN (?, ?) AND visible_ms <= "
                 + tx.dialect().nowMillis() + " ORDER BY visible_ms, id LIMIT 1" + tx.dialect().skipLocked();
         TaskRow row;
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setString(1, namespaceId);
             ps.setString(2, taskQueue);
             ps.setInt(3, kind);
+            ps.setInt(4, otherKind);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
                     return null;
                 }
-                row = new TaskRow(rs.getLong(1), namespaceId, taskQueue, kind, rs.getString(2), rs.getString(3),
-                        rs.getLong(4), rs.getInt(5));
+                row = new TaskRow(rs.getLong(1), namespaceId, taskQueue, rs.getInt(2), rs.getString(3),
+                        rs.getString(4), rs.getLong(5), rs.getInt(6));
             }
         }
         try (PreparedStatement ps = tx.connection().prepareStatement("DELETE FROM wf_tasks WHERE id = ?")) {
@@ -257,12 +277,17 @@ final class ExecutionStore {
 
     void insertTimer(Tx tx, MutableState ms, int kind, long refId, String refText, int attempt, long delayMs)
             throws SQLException {
+        insertTimer(tx, ms.namespaceId, ms.workflowId, ms.runId, kind, refId, refText, attempt, delayMs);
+    }
+
+    void insertTimer(Tx tx, String namespaceId, String workflowId, String runId, int kind, long refId,
+                     String refText, int attempt, long delayMs) throws SQLException {
         String sql = "INSERT INTO wf_timers (namespace_id, workflow_id, run_id, kind, ref_id, ref_text, attempt,"
                 + " due_ms) VALUES (?, ?, ?, ?, ?, ?, ?, " + tx.dialect().nowMillis() + " + ?)";
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
-            ps.setString(1, ms.namespaceId);
-            ps.setString(2, ms.workflowId);
-            ps.setString(3, ms.runId);
+            ps.setString(1, namespaceId);
+            ps.setString(2, workflowId);
+            ps.setString(3, runId);
             ps.setInt(4, kind);
             ps.setLong(5, refId);
             ps.setString(6, refText);
@@ -319,6 +344,69 @@ final class ExecutionStore {
             ps.executeUpdate();
         }
         return row;
+    }
+
+    // Runs with a task waiting on a queue; used to move sticky tasks back when a worker shuts down.
+    List<String> runsWithTasks(Tx tx, String namespaceId, String taskQueue, int kind) throws SQLException {
+        String sql = "SELECT DISTINCT run_id FROM wf_tasks WHERE namespace_id = ? AND task_queue = ? AND kind = ?";
+        List<String> runs = new ArrayList<>();
+        try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
+            ps.setString(1, namespaceId);
+            ps.setString(2, taskQueue);
+            ps.setInt(3, kind);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    runs.add(rs.getString(1));
+                }
+            }
+        }
+        return runs;
+    }
+
+    long insertQuery(Tx tx, String namespaceId, String runId, byte[] request) throws SQLException {
+        String sql = "INSERT INTO wf_queries (namespace_id, run_id, request, state, created_ms)"
+                + " VALUES (?, ?, ?, ?, " + tx.dialect().nowMillis() + ") RETURNING id";
+        try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
+            ps.setString(1, namespaceId);
+            ps.setString(2, runId);
+            ps.setBytes(3, request);
+            ps.setInt(4, QUERY_PENDING);
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getLong(1);
+            }
+        }
+    }
+
+    QueryRow loadQuery(Tx tx, long id, boolean forUpdate) throws SQLException {
+        String sql = "SELECT id, namespace_id, run_id, state, request, result FROM wf_queries WHERE id = ?"
+                + (forUpdate ? tx.dialect().forUpdate() : "");
+        try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
+            ps.setLong(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? new QueryRow(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getInt(4),
+                        rs.getBytes(5), rs.getBytes(6)) : null;
+            }
+        }
+    }
+
+    // Moves a query on only from the expected state, so a late answer cannot overwrite a cancelled query.
+    boolean setQueryState(Tx tx, long id, int expectedState, int state, byte[] result) throws SQLException {
+        String sql = "UPDATE wf_queries SET state = ?, result = ? WHERE id = ? AND state = ?";
+        try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
+            ps.setInt(1, state);
+            ps.setBytes(2, result);
+            ps.setLong(3, id);
+            ps.setInt(4, expectedState);
+            return ps.executeUpdate() == 1;
+        }
+    }
+
+    void deleteQuery(Tx tx, long id) throws SQLException {
+        try (PreparedStatement ps = tx.connection().prepareStatement("DELETE FROM wf_queries WHERE id = ?")) {
+            ps.setLong(1, id);
+            ps.executeUpdate();
+        }
     }
 
     static byte[] toJson(MutableState ms) {
