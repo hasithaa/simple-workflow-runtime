@@ -16,7 +16,7 @@ integration's pods share one relational database and need no separate workflow s
 
 ### Non-goals
 
-Multi-cluster replication, Nexus, schedules (may come later), archival, batch operations, the full visibility query
+Multi-cluster replication, Nexus, schedules (may come later), archival (roadmap), batch operations, the full visibility query
 language, and Temporal-level throughput.
 
 ## 2. Architecture
@@ -366,3 +366,13 @@ driving (through the integration's HTTP API) follows with the Ballerina template
     database between the phases.
   - The engine's optional network port (`EngineServer`, `./gradlew :engine:installDist`) let the module's own
     integration suite run unchanged against the engine on SQLite: 193 passing, 0 failing.
+
+## 19. Data retention
+
+Closed runs are deleted after the namespace's retention (`wf_namespaces.retention_ms`; default 30 days, 0 keeps them).
+Each engine runs `RetentionSweeper` once a minute: it selects runs with `close_ms` older than the retention on the
+database clock (index `wf_executions_by_close`), in batches of 500, and deletes their tasks, timers, queries, search
+attributes, upgrade failures, history, the current-run pointer when it still names that run, and finally the execution
+row, re-checking that it is still closed. A sweep, not a timer per run, so a retention change also applies to runs that
+already closed; the configured retention is written on every engine start. Several engines may sweep at once: a run
+deleted by one is gone for the others. Archival before deletion is on the roadmap.

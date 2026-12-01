@@ -19,6 +19,7 @@
 package io.ballerina.lib.workflow.engine;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 // Runs the engine as a standalone server, for tools and for running Temporal-based test suites against it:
 //   engine-server --port 7233 --sqlite workflow.db
@@ -42,6 +43,7 @@ public final class EngineServer {
                 case "--user" -> user = args[i + 1];
                 case "--password" -> password = args[i + 1];
                 case "--namespace" -> builder.namespace(args[i + 1]);
+                case "--retention-days" -> builder.retention(TimeUnit.DAYS.toMillis(Long.parseLong(args[i + 1])));
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }

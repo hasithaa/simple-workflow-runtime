@@ -39,7 +39,8 @@ public final class EmbeddedEngines {
     }
 
     // Starts the engine once per JVM and returns a new in-process channel to it. Config keys: database (sqlite or
-    // postgres), path (SQLite file), url, user, password, poolSize, namespace, engineId, and ephemeral=true for a
+    // postgres), path (SQLite file), url, user, password, poolSize, namespace, engineId, retentionDays (closed runs
+    // are deleted after this many days, 0 keeps them), and ephemeral=true for a
     // throwaway SQLite file (workflow's deprecated IN_MEMORY mode: nothing survives a restart). replayCheck, when
     // given, enables the safe upgrade of pinned runs: (workflowType, history) -> null if it replays, else why not.
     public static synchronized ManagedChannel channel(Map<String, String> config,
@@ -70,7 +71,9 @@ public final class EmbeddedEngines {
     static Engine build(Map<String, String> config, BiFunction<String, History, String> replayCheck) {
         Engine.Builder builder = Engine.builder()
                 .engineId(config.getOrDefault("engineId", defaultEngineId()))
-                .namespace(config.getOrDefault("namespace", "default"));
+                .namespace(config.getOrDefault("namespace", "default"))
+                .retention(java.util.concurrent.TimeUnit.DAYS.toMillis(
+                        Long.parseLong(config.getOrDefault("retentionDays", "30"))));
         String database = config.getOrDefault("database", "sqlite");
         if (Boolean.parseBoolean(config.getOrDefault("ephemeral", "false"))) {
             try {

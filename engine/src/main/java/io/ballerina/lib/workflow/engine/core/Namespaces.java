@@ -41,8 +41,9 @@ public final class Namespaces {
     public Namespace register(String name, long retentionMs) {
         String id = UUID.nameUUIDFromBytes(("namespace:" + name).getBytes(StandardCharsets.UTF_8)).toString();
         db.inTx(tx -> {
+            // The latest configured retention wins, so changing it applies to runs that already closed too.
             String sql = "INSERT INTO wf_namespaces (id, name, retention_ms, created_ms) VALUES (?, ?, ?, ?)"
-                    + " ON CONFLICT DO NOTHING";
+                    + " ON CONFLICT (id) DO UPDATE SET retention_ms = excluded.retention_ms";
             try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
                 ps.setString(1, id);
                 ps.setString(2, name);
@@ -52,6 +53,7 @@ public final class Namespaces {
             }
             return null;
         });
+        byName.remove(name);
         return resolve(name);
     }
 

@@ -47,8 +47,30 @@ Throughput numbers and how to measure them: [docs/design.md](docs/design.md#9-th
   ([ballerina/README.md](ballerina/README.md)); the module's own integration suite passes against the engine
   (193 of 193), and a rolling update through the module moves compatible runs and keeps conflicting ones
 - the engine as a standalone server on a TCP port (`EngineServer`), for Temporal tools and test suites
+- data retention: every engine sweeps once a minute and deletes all rows of runs closed longer ago than the
+  namespace's retention (default 30 days, `0` keeps them forever; `Engine.Builder.retention`, the `retentionDays`
+  embedded setting, `--retention-days`). Running workflows are never touched; a changed retention applies to runs
+  that already closed
 
-Next: drive the load framework through an integration's HTTP API, and wire the module's CI to run against the engine.
+## Not supported
+
+The engine serves what `ballerina/workflow` uses. These Temporal features are out of scope; the module exposes none
+of them, and an integration that needs them runs on Temporal:
+
+| Temporal feature | Here |
+|---|---|
+| Schedules and cron workflows | Not supported (workflows can still loop on timers) |
+| Nexus (cross-namespace operations) | Not supported |
+| Batch operations (bulk signal, cancel, terminate, reset) | Not supported |
+| Multi-cluster replication | Not supported; one database, with its own backup and failover |
+| Full visibility query language, Elasticsearch | A subset compiled to SQL |
+| Workflow start delay | Not supported |
+| Archival of closed runs to blob storage | Roadmap; today closed runs are deleted at retention |
+
+## Roadmap
+
+- Archival: export closed runs' history to files or object storage before retention deletes them
+- Drive the load framework through an integration's HTTP API, and wire the module's CI to run against the engine
 
 ## Use
 

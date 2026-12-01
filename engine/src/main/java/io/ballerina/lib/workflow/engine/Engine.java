@@ -134,6 +134,11 @@ public final class Engine implements AutoCloseable {
         return core.versioning();
     }
 
+    // Deletes closed runs past their retention now; each engine also does this every minute.
+    public int sweepRetention() {
+        return core.sweepRetention();
+    }
+
     public io.ballerina.lib.workflow.engine.core.Namespaces.Namespace namespace(String name) {
         return core.namespaces().resolve(name);
     }
@@ -255,7 +260,7 @@ public final class Engine implements AutoCloseable {
         private String sqlitePath;
         private String engineId;
         private String namespace = "default";
-        private long retentionMs = TimeUnit.DAYS.toMillis(3);
+        private long retentionMs = TimeUnit.DAYS.toMillis(30);
         private long maxPollMs = 60_000;
         private boolean manageSchema = true;
         private ReplayVerifier replayVerifier;

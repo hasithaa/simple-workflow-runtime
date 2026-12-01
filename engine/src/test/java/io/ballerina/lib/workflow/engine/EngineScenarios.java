@@ -68,7 +68,11 @@ abstract class EngineScenarios {
     protected SdkHarness sdk;
     protected String taskQueue;
 
-    protected abstract Engine newEngine(String engineId);
+    protected abstract Engine newEngine(String engineId, long retentionMs);
+
+    protected Engine newEngine(String engineId) {
+        return newEngine(engineId, java.util.concurrent.TimeUnit.DAYS.toMillis(30));
+    }
 
     @BeforeEach
     void startEngine() {
@@ -460,6 +464,33 @@ abstract class EngineScenarios {
                 && e.getWorkflowTaskFailedEventAttributes().getCause()
                 == WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW));
         assertEquals(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, events.get(events.size() - 1).getEventType());
+    }
+
+    @Test
+    void deletesClosedRunsPastRetention() throws InterruptedException {
+        String closed = newId();
+        assertEquals("Hello Ann (attempt 1)", newStub(TestWorkflows.Greeter.class, closed).greet("Ann"));
+        String open = newId();
+        InteractionWorkflows.Approval running = newStub(InteractionWorkflows.Approval.class, open);
+        WorkflowClient.start(running::collect);
+        running.approve("ann");
+        assertEquals(0, engine.sweepRetention());
+
+        // A restart with a shorter retention applies it to runs that already closed.
+        sdk.close();
+        engine.close();
+        engine = newEngine("engine-a", 1).start();
+        sdk = new SdkHarness(engine).worker(taskQueue, EngineScenarios::registerAll);
+        Thread.sleep(5);
+        assertTrue(engine.sweepRetention() >= 1);
+
+        io.grpc.StatusRuntimeException gone = org.junit.jupiter.api.Assertions.assertThrows(
+                io.grpc.StatusRuntimeException.class, () -> describe(closed));
+        assertEquals(io.grpc.Status.Code.NOT_FOUND, gone.getStatus().getCode());
+        assertEquals(WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING, describe(open).getStatus());
+        InteractionWorkflows.Approval again = sdk.client.newWorkflowStub(InteractionWorkflows.Approval.class, open);
+        again.approve("done");
+        assertEquals(List.of("ann", "done"), sdk.client.newUntypedWorkflowStub(open).getResult(List.class));
     }
 
     protected io.temporal.api.workflow.v1.WorkflowExecutionInfo describeRun(String workflowId, String runId) {

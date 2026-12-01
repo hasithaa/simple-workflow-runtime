@@ -48,6 +48,7 @@ CREATE INDEX IF NOT EXISTS wf_executions_by_workflow ON wf_executions (namespace
 CREATE INDEX IF NOT EXISTS wf_executions_by_start ON wf_executions (namespace_id, start_ms, run_id);
 CREATE INDEX IF NOT EXISTS wf_executions_by_status ON wf_executions (namespace_id, status, start_ms);
 CREATE INDEX IF NOT EXISTS wf_executions_by_type ON wf_executions (namespace_id, workflow_type, start_ms);
+CREATE INDEX IF NOT EXISTS wf_executions_by_close ON wf_executions (close_ms);
 
 CREATE TABLE IF NOT EXISTS wf_current_executions (
     namespace_id TEXT NOT NULL,

@@ -31,6 +31,7 @@ public final class EngineCore implements AutoCloseable {
     private final Visibility visibility;
 
     private final Versioning versioning;
+    private final RetentionSweeper retention;
 
     public EngineCore(Database db, String engineId, io.ballerina.lib.workflow.engine.ReplayVerifier verifier) {
         ExecutionStore store = new ExecutionStore();
@@ -43,12 +44,19 @@ public final class EngineCore implements AutoCloseable {
         this.searchAttributes = new SearchAttributeIndex(db);
         this.visibility = new Visibility(db, searchAttributes);
         this.versioning = new Versioning(db, store, history, engineId, verifier);
+        this.retention = new RetentionSweeper(db, engineId);
         history.setStickyPolicy(versioning::stickyUsable);
     }
 
     public void start() {
         timers.start();
         versioning.start();
+        retention.start();
+    }
+
+    // Deletes the closed runs past their namespace's retention now, instead of waiting for the next sweep.
+    public int sweepRetention() {
+        return retention.sweep();
     }
 
     public Versioning versioning() {
@@ -96,6 +104,7 @@ public final class EngineCore implements AutoCloseable {
 
     @Override
     public void close() {
+        retention.close();
         versioning.close();
         timers.close();
     }
