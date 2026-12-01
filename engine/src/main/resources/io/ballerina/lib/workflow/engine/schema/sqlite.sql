@@ -125,6 +125,42 @@ CREATE INDEX IF NOT EXISTS wf_search_attributes_by_run ON wf_search_attributes (
 CREATE INDEX IF NOT EXISTS wf_search_attributes_by_kw ON wf_search_attributes (namespace_id, name, kw);
 CREATE INDEX IF NOT EXISTS wf_search_attributes_by_num ON wf_search_attributes (namespace_id, name, num);
 
+-- Worker versioning: a deployment (the integration) and its versions (build ids), recorded from worker polls.
+CREATE TABLE IF NOT EXISTS wf_deployments (
+    namespace_id     TEXT NOT NULL,
+    deployment       TEXT NOT NULL,
+    current_build_id TEXT,
+    manual           INTEGER NOT NULL,
+    created_ms       INTEGER NOT NULL,
+    changed_ms       INTEGER NOT NULL,
+    upgrade_owner    TEXT,
+    upgrade_lease_ms INTEGER,
+    PRIMARY KEY (namespace_id, deployment)
+);
+
+CREATE TABLE IF NOT EXISTS wf_deployment_versions (
+    namespace_id     TEXT NOT NULL,
+    deployment       TEXT NOT NULL,
+    build_id         TEXT NOT NULL,
+    first_poll_ms    INTEGER NOT NULL,
+    last_poll_ms     INTEGER NOT NULL,
+    current_since_ms INTEGER,
+    last_current_ms  INTEGER,
+    PRIMARY KEY (namespace_id, deployment, build_id)
+);
+
+-- Runs the safe upgrade could not move to a new version: replaying their history on it failed.
+CREATE TABLE IF NOT EXISTS wf_upgrade_failures (
+    namespace_id TEXT NOT NULL,
+    run_id       TEXT NOT NULL,
+    from_build   TEXT NOT NULL,
+    to_build     TEXT NOT NULL,
+    message      TEXT NOT NULL,
+    at_ms        INTEGER NOT NULL,
+    PRIMARY KEY (namespace_id, run_id, to_build)
+);
+CREATE INDEX IF NOT EXISTS wf_executions_by_build ON wf_executions (namespace_id, build_id, status);
+
 CREATE TABLE IF NOT EXISTS wf_engine_lock (
     id           INTEGER PRIMARY KEY,
     owner        TEXT NOT NULL,

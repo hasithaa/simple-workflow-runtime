@@ -115,29 +115,37 @@ its cached state. `ShutdownWorker` moves waiting sticky tasks at once; a crashed
 
 ## 7. Worker versioning
 
-The model follows Temporal Worker Deployments, which SDK 1.32 already sends: `deployment_options` (deployment name,
-build id) on polls and `versioning_behavior` on task completion.
+Built in M4 on Temporal's Worker Deployment model, which SDK 1.32 sends: `deployment_options` (deployment name,
+build id, versioned mode) on every poll and `versioning_behavior` on each completed workflow task.
 
-- **Deployment** = the integration. **Build id** = the integration's version plus a code hash, set by the module.
-- `deployment_versions(namespace, deployment, build_id, status, first_poll, last_poll)`, with status `CURRENT`,
-  `RAMPING`, `DRAINING`, `DRAINED`, `INACTIVE`.
-- **Pinned** executions keep the build id that first completed a workflow task. Their tasks carry that build id, and
-  only pollers with the same build id claim them. **Auto-upgrade** executions always route to the current version.
-- New workflows start on the current version. Promotion is `AUTO` (a newly polling build becomes current) or `MANUAL`
-  (API/ICP). The default is `AUTO`.
+- **Deployment** = the integration; **build id** = its version. A version is recorded the first time its workers
+  poll (`wf_deployment_versions`). By default a version polling for the first time becomes **current**, which is a
+  Kubernetes rolling update. `SetWorkerDeploymentCurrentVersion` switches the deployment to manual promotion (for
+  rollbacks), after which new versions wait to be promoted.
+- **Routing.** A run pins to a build when a versioned worker completes its first task with `PINNED`. The run's
+  workflow tasks, activity tasks and query tasks carry that build id and only that build's pollers claim them.
+  Unpinned tasks (a new run's first task, `AUTO_UPGRADE` runs) go to the current version's pollers. Unversioned
+  workers see unversioned tasks only. A claim of a task whose build no longer matches the run is dropped as stale.
+- Children started on the parent's task queue inherit the parent's pin. Continue-as-new starts unpinned, so the next
+  run takes the current version (the usual way to move long-lived workflows to new code).
+- **Sticky queues** belong to one worker, so pinned runs keep them. An auto-upgrade run whose sticky worker is not
+  on the current version skips the sticky queue.
+- **Status** per version: `CURRENT`; `DRAINING` while open runs are pinned to it; `DRAINED` once none are (its pods
+  can go); `INACTIVE` if it was never current. `DescribeWorkerDeployment` and `ListWorkerDeployments` report it.
 
-**The embedded problem.** A Kubernetes rolling update removes every old pod, so workflows pinned to the old build
-stall. Long-running human-task workflows make this the common case, not an edge case. The proposed default is a
-**safe auto-upgrade**:
+**Safe upgrade.** A Kubernetes rolling update removes every old pod, so runs pinned to the old version would stall.
+The integration gives the engine a `ReplayVerifier` (the workflow module implements it with the SDK's
+`WorkflowReplayer` and its registered workflow types). An engine whose local workers run the current version holds
+the deployment's upgrade lease and, every few seconds, replays each open run pinned to an older version on its own
+code:
 
-1. When a new build becomes current, its pods replay each open execution pinned to the old build against the new code
-   (the module already has `WorkflowReplayer`). This is background work, rate-limited and claimed with the same
-   `SKIP LOCKED` pattern.
-2. Executions that replay cleanly are re-pinned to the new build.
-3. Executions that fail replay stay pinned and are reported in the management API/ICP with the failing event. The
-   operator keeps an old-version deployment running until they drain, resets them, or terminates them.
+1. A run that replays cleanly is re-pinned to the current version, provided it has not changed since its history was
+   read. Its waiting workflow and activity tasks are queued again for the new version.
+2. A run that does not replay stays pinned and is recorded in `wf_upgrade_failures` with the replay error. The
+   operator keeps an old-version pod running until it drains, resets the run, or terminates it.
 
-A version is `DRAINED` when no open execution is pinned to it, so operators know when an old deployment can go.
+The SDK treats commands added after the end of a recorded history as new, so a replay check only rejects changes
+that conflict with what already happened. That is the right test: such a run can continue on the new code.
 
 ## 8. Scope: one integration, several versions
 
@@ -269,8 +277,9 @@ behind the same interface.
 | M1 | start, workflow tasks, activities (retry + timeouts), timers, complete/fail, history, describe on Postgres and SQLite, two-pod kill test (Postgres) (done; benchmark harness moved to M3) |
 | M2 | signals, updates, queries, sticky queues, children, cancel/terminate, continue-as-new, signal external, memo + search attributes (done) |
 | M3 | visibility list/count/open/closed with the query subset, operator search attributes, reset, LISTEN/NOTIFY, timer leasing, benchmark harness, version-skew safety (done; module suite in `EMBEDDED` mode moved to M5) |
-| M4 | worker versioning with safe auto-upgrade; build-id routing for workflow, query, update and activity tasks |
-| M5 | `ballerina/workflow.runtime` package, module `EMBEDDED` mode, performance tuning |
+| M4 | worker versioning: deployments, automatic and manual promotion, build-id routing for workflow, activity and query tasks, pinned and auto-upgrade runs, safe upgrade by replay, drainage status (done) |
+| M5 | load and verification framework (section 17) |
+| M6 | `ballerina/workflow.runtime` package, module `EMBEDDED` mode, module test suite, performance tuning |
 
 ## 16. Open decisions
 
@@ -278,3 +287,48 @@ behind the same interface.
 2. ~~Default isolation tier~~: decided 2026-12-01, one integration per database (section 8).
 3. Whether the external gRPC port is on by default (proposed: off).
 4. The Temporal SDK test server (MIT) is the protocol reference. Code taken from it keeps its MIT notice in `NOTICE`.
+
+## 17. Load and verification framework (M5)
+
+Goal: run realistic and adversarial traffic against the engine, then prove from the database alone that every run
+behaved correctly. This is the acceptance gate for the runtime: a change ships only if a full plan verifies clean.
+
+**Templates.** Workflow shapes that match what integrations build, each with a model of its correct outcome:
+
+- *single*: a chain of activities with retries and an occasional failure;
+- *human task*: waits for a person's decision (signal or update) with a deadline, reminders and escalation;
+- *event-driven*: waits for several correlated events that arrive at random intervals.
+
+**Driver (JMeter-like).** A plan file sets the template mix, the arrival pattern (constant, ramp, burst, Poisson),
+duration, concurrency and a seed. A random data generator produces ids, correlation keys, amounts and payloads of
+varying size. The same seed reproduces the same run.
+
+**Fault patterns**, injected per template at a configured rate:
+
+| Pattern | What the driver does | Expected behavior |
+|---|---|---|
+| reordered events | sends correlated events out of order | the workflow completes with the same outcome |
+| duplicate events | sends an event twice | handled once (dedup by event id) |
+| late or missing events | delays an event past the deadline, or drops it | the timeout path runs; late events after close get `NOT_FOUND` |
+| partial data | omits required fields in a payload | the validation path rejects it (update rejected, or the workflow records an error) |
+| wrong correlation | signals an unknown or closed workflow id | `NOT_FOUND`; no other run changes |
+| crash | kills an engine or worker mid-run | the run completes on another engine |
+| rollout | starts a new version mid-test | pinned runs finish on their version; safe upgrade moves compatible ones |
+
+**Ledger.** Every driver action (start, signal, update, query, expected outcome) is appended to a JSON-lines ledger
+keyed by workflow id, with the seed and the template's expected final state.
+
+**Verifier.** Reads the engine database (a live database, a restored `pg_dump`, or a copy of the SQLite file) and
+checks, for every workflow id in the ledger:
+
+- final status and result match the template's model for the actions sent;
+- history invariants: contiguous event ids, workflow tasks paired (scheduled, started, then completed, failed or timed
+  out), every scheduled activity, timer and child closed or still pending, no events after the close event, signal
+  count equals accepted signals sent, timers fired no earlier than their duration, retry attempts within the policy;
+- table invariants: `current_executions` points to the latest run, search attribute rows match state, a running run
+  has a pending task, timer or wait (no stuck runs), and closed runs leave no live tasks.
+
+It reports per-template pass or fail with the failing ids, plus latency percentiles from the ledger timestamps.
+
+**Delivery.** A `loadtest` Gradle module with a CLI (`run plan.yaml`, `verify --db … --ledger …`), plans for a CI
+smoke run and a long soak, and the templates as Java SDK workflows first (Ballerina templates follow with M6).

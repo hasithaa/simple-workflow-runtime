@@ -72,10 +72,16 @@ final class Ops {
     final ExecutionStore store;
     private final Notifier notifier;
     private volatile HistoryEngine.TimerHint timerHint = delayMs -> { };
+    // Whether the run's sticky worker runs the version its next task belongs to (set by versioning).
+    private volatile java.util.function.Predicate<MutableState> stickyUsable = ms -> true;
 
     Ops(ExecutionStore store, Notifier notifier) {
         this.store = store;
         this.notifier = notifier;
+    }
+
+    void setStickyPolicy(java.util.function.Predicate<MutableState> policy) {
+        this.stickyUsable = policy;
     }
 
     void setTimerHint(HistoryEngine.TimerHint hint) {
@@ -201,7 +207,7 @@ final class Ops {
     // Goes to the sticky queue of the worker that ran the last task, with a timeout back to the normal queue.
     void scheduleWorkflowTask(Mutation m, int attempt, long delayMs) throws SQLException {
         MutableState ms = m.ms;
-        boolean sticky = ms.stickyQueue != null;
+        boolean sticky = ms.stickyQueue != null && stickyUsable.test(ms);
         TaskQueue queue = sticky
                 ? TaskQueue.newBuilder().setName(ms.stickyQueue).setKind(TaskQueueKind.TASK_QUEUE_KIND_STICKY)
                         .setNormalName(ms.taskQueue).build()
@@ -381,6 +387,9 @@ final class Ops {
         Memo memo = Memo.getDefaultInstance();
         SearchAttributes searchAttributes = SearchAttributes.getDefaultInstance();
         RetryPolicy retryPolicy;
+        // A child on its parent's task queue starts pinned to the parent's version.
+        String buildId;
+        String deploymentName;
         ContinueAsNewInitiator initiator;
         Failure continuedFailure;
         Payloads lastCompletionResult;
@@ -427,6 +436,8 @@ final class Ops {
         ms.parentInitiatedEventId = r.parentInitiatedEventId;
         ms.rootWorkflowId = r.rootWorkflowId;
         ms.rootRunId = r.rootRunId;
+        ms.buildId = r.buildId;
+        ms.deploymentName = r.deploymentName;
         SearchAttributeIndex.upsert(ms, r.searchAttributes.getIndexedFieldsMap());
         r.memo.getFieldsMap().forEach((k, v) -> ms.memo.put(k, v.toByteArray()));
 

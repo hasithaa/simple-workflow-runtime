@@ -23,6 +23,7 @@ import io.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse;
 import io.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse;
 
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 // Long polls: claim a task row, or wait for a local wake-up or the next database poll.
 public final class Matching {
@@ -46,19 +47,23 @@ public final class Matching {
 
     // A poll whose caller has gone stops before claiming, so no task is started for a dead connection.
     public PollWorkflowTaskQueueResponse pollWorkflowTask(String namespaceId, String taskQueue, String identity,
-                                                          long deadlineMs, BooleanSupplier cancelled)
+                                                          long deadlineMs, BooleanSupplier cancelled,
+                                                          Supplier<ExecutionStore.BuildFilter> build)
             throws InterruptedException {
         String key = Notifier.queueKey(namespaceId, taskQueue, ExecutionStore.TASK_WORKFLOW);
         long wait = MIN_POLL_MS;
+        boolean signalled = false;
         while (true) {
             if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
                 throw new InterruptedException("poll cancelled");
             }
-            // Query tasks share the workflow task queue: the SDK answers them through the same poller.
+            // Query tasks share the workflow task queue: the SDK answers them through the same poller. The filter is
+            // read each round: a promotion during a long poll changes whether this poller is current.
+            ExecutionStore.BuildFilter filter = build.get();
             Object claimed = db.inTx(tx -> {
                 for (int i = 0; i < STALE_ROWS_PER_TX; i++) {
                     ExecutionStore.TaskRow row = store.claimTask(tx, namespaceId, taskQueue,
-                            ExecutionStore.TASK_WORKFLOW, ExecutionStore.TASK_QUERY);
+                            ExecutionStore.TASK_WORKFLOW, ExecutionStore.TASK_QUERY, filter);
                     if (row == null) {
                         return null;
                     }
@@ -72,6 +77,8 @@ public final class Matching {
             });
             if (claimed != null) {
                 notifier.signalOne(key);
+            } else if (signalled) {
+                notifier.passOn(key);
             }
             if (claimed instanceof PollWorkflowTaskQueueResponse query) {
                 return query;
@@ -83,24 +90,27 @@ public final class Matching {
             if (remaining <= 0) {
                 return PollWorkflowTaskQueueResponse.getDefaultInstance();
             }
-            notifier.awaitOne(key, Math.min(remaining, wait));
+            signalled = notifier.awaitOne(key, Math.min(remaining, wait));
             wait = Math.min(MAX_POLL_MS, wait * 2);
         }
     }
 
     public PollActivityTaskQueueResponse pollActivityTask(String namespaceId, String namespaceName, String taskQueue,
-                                                          String identity, long deadlineMs, BooleanSupplier cancelled)
+                                                          String identity, long deadlineMs, BooleanSupplier cancelled,
+                                                          Supplier<ExecutionStore.BuildFilter> build)
             throws InterruptedException {
         String key = Notifier.queueKey(namespaceId, taskQueue, ExecutionStore.TASK_ACTIVITY);
         long wait = MIN_POLL_MS;
+        boolean signalled = false;
         while (true) {
             if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
                 throw new InterruptedException("poll cancelled");
             }
+            ExecutionStore.BuildFilter filter = build.get();
             PollActivityTaskQueueResponse response = db.inTx(tx -> {
                 for (int i = 0; i < STALE_ROWS_PER_TX; i++) {
                     ExecutionStore.TaskRow row = store.claimTask(tx, namespaceId, taskQueue,
-                            ExecutionStore.TASK_ACTIVITY);
+                            ExecutionStore.TASK_ACTIVITY, ExecutionStore.TASK_ACTIVITY, filter);
                     if (row == null) {
                         return null;
                     }
@@ -116,11 +126,14 @@ public final class Matching {
                 notifier.signalOne(key);
                 return response;
             }
+            if (signalled) {
+                notifier.passOn(key);
+            }
             long remaining = deadlineMs - System.currentTimeMillis();
             if (remaining <= 0) {
                 return PollActivityTaskQueueResponse.getDefaultInstance();
             }
-            notifier.awaitOne(key, Math.min(remaining, wait));
+            signalled = notifier.awaitOne(key, Math.min(remaining, wait));
             wait = Math.min(MAX_POLL_MS, wait * 2);
         }
     }

@@ -93,7 +93,20 @@ import io.temporal.api.workflowservice.v1.ScanWorkflowExecutionsRequest;
 import io.temporal.api.workflowservice.v1.ScanWorkflowExecutionsResponse;
 import io.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest;
 import io.temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse;
+import io.temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest;
+import io.temporal.api.workflowservice.v1.DescribeWorkerDeploymentResponse;
+import io.temporal.api.workflowservice.v1.ListWorkerDeploymentsRequest;
+import io.temporal.api.workflowservice.v1.ListWorkerDeploymentsResponse;
+import io.temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest;
+import io.temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse;
 import io.temporal.api.workflowservice.v1.WorkflowServiceGrpc;
+import io.ballerina.lib.workflow.engine.core.Versioning;
+import io.temporal.api.deployment.v1.RoutingConfig;
+import io.temporal.api.deployment.v1.WorkerDeploymentInfo;
+import io.temporal.api.deployment.v1.WorkerDeploymentVersion;
+import io.temporal.api.enums.v1.VersionDrainageStatus;
+import io.temporal.api.enums.v1.WorkerDeploymentVersionStatus;
+import com.google.protobuf.util.Timestamps;
 import io.ballerina.lib.workflow.engine.core.Visibility;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -171,9 +184,12 @@ public final class WorkflowServiceImpl extends WorkflowServiceGrpc.WorkflowServi
     @Override
     public void pollWorkflowTaskQueue(PollWorkflowTaskQueueRequest request,
                                       StreamObserver<PollWorkflowTaskQueueResponse> observer) {
-        handle(observer, () -> core.matching().pollWorkflowTask(namespaceId(request.getNamespace()),
-                request.getTaskQueue().getName(), request.getIdentity(), pollDeadline(),
-                Context.current()::isCancelled));
+        handle(observer, () -> {
+            String namespaceId = namespaceId(request.getNamespace());
+            return core.matching().pollWorkflowTask(namespaceId, request.getTaskQueue().getName(),
+                    request.getIdentity(), pollDeadline(), Context.current()::isCancelled,
+                    core.buildFilter(namespaceId, request.getDeploymentOptions()));
+        });
     }
 
     @Override
@@ -197,9 +213,12 @@ public final class WorkflowServiceImpl extends WorkflowServiceGrpc.WorkflowServi
     @Override
     public void pollActivityTaskQueue(PollActivityTaskQueueRequest request,
                                       StreamObserver<PollActivityTaskQueueResponse> observer) {
-        handle(observer, () -> core.matching().pollActivityTask(namespaceId(request.getNamespace()),
-                request.getNamespace(), request.getTaskQueue().getName(), request.getIdentity(), pollDeadline(),
-                Context.current()::isCancelled));
+        handle(observer, () -> {
+            String namespaceId = namespaceId(request.getNamespace());
+            return core.matching().pollActivityTask(namespaceId, request.getNamespace(),
+                    request.getTaskQueue().getName(), request.getIdentity(), pollDeadline(),
+                    Context.current()::isCancelled, core.buildFilter(namespaceId, request.getDeploymentOptions()));
+        });
     }
 
     @Override
@@ -403,6 +422,108 @@ public final class WorkflowServiceImpl extends WorkflowServiceGrpc.WorkflowServi
                     .setNextPageToken(page.nextPageToken())
                     .build();
         });
+    }
+
+    // ---------------------------------------------------------------- worker deployments
+
+    @Override
+    public void setWorkerDeploymentCurrentVersion(SetWorkerDeploymentCurrentVersionRequest request,
+                                                  StreamObserver<SetWorkerDeploymentCurrentVersionResponse> observer) {
+        handle(observer, () -> {
+            String namespaceId = namespaceId(request.getNamespace());
+            String previous = core.versioning().describe(namespaceId, request.getDeploymentName()).currentBuildId();
+            core.versioning().setCurrent(namespaceId, request.getDeploymentName(), request.getBuildId(),
+                    request.getAllowNoPollers());
+            SetWorkerDeploymentCurrentVersionResponse.Builder response =
+                    SetWorkerDeploymentCurrentVersionResponse.newBuilder();
+            if (previous != null) {
+                response.setPreviousDeploymentVersion(version(request.getDeploymentName(), previous));
+            }
+            return response.build();
+        });
+    }
+
+    @Override
+    public void describeWorkerDeployment(DescribeWorkerDeploymentRequest request,
+                                         StreamObserver<DescribeWorkerDeploymentResponse> observer) {
+        handle(observer, () -> DescribeWorkerDeploymentResponse.newBuilder()
+                .setWorkerDeploymentInfo(deploymentInfo(core.versioning().describe(namespaceId(request.getNamespace()),
+                        request.getDeploymentName())))
+                .build());
+    }
+
+    @Override
+    public void listWorkerDeployments(ListWorkerDeploymentsRequest request,
+                                      StreamObserver<ListWorkerDeploymentsResponse> observer) {
+        handle(observer, () -> {
+            String namespaceId = namespaceId(request.getNamespace());
+            ListWorkerDeploymentsResponse.Builder response = ListWorkerDeploymentsResponse.newBuilder();
+            for (String name : core.versioning().deployments(namespaceId)) {
+                Versioning.DeploymentInfo info = core.versioning().describe(namespaceId, name);
+                ListWorkerDeploymentsResponse.WorkerDeploymentSummary.Builder summary =
+                        ListWorkerDeploymentsResponse.WorkerDeploymentSummary.newBuilder()
+                                .setName(name)
+                                .setCreateTime(Timestamps.fromMillis(info.createdMs()))
+                                .setRoutingConfig(routing(info));
+                for (Versioning.VersionInfo v : info.versions()) {
+                    if (v.buildId().equals(info.currentBuildId())) {
+                        summary.setCurrentVersionSummary(versionSummary(name, v));
+                    }
+                }
+                if (!info.versions().isEmpty()) {
+                    summary.setLatestVersionSummary(versionSummary(name,
+                            info.versions().get(info.versions().size() - 1)));
+                }
+                response.addWorkerDeployments(summary);
+            }
+            return response.build();
+        });
+    }
+
+    private static WorkerDeploymentInfo deploymentInfo(Versioning.DeploymentInfo info) {
+        WorkerDeploymentInfo.Builder out = WorkerDeploymentInfo.newBuilder()
+                .setName(info.name())
+                .setCreateTime(Timestamps.fromMillis(info.createdMs()))
+                .setRoutingConfig(routing(info));
+        for (Versioning.VersionInfo v : info.versions()) {
+            out.addVersionSummaries(versionSummary(info.name(), v));
+        }
+        return out.build();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static RoutingConfig routing(Versioning.DeploymentInfo info) {
+        RoutingConfig.Builder routing = RoutingConfig.newBuilder()
+                .setCurrentVersionChangedTime(Timestamps.fromMillis(info.changedMs()));
+        if (info.currentBuildId() != null) {
+            routing.setCurrentDeploymentVersion(version(info.name(), info.currentBuildId()))
+                    .setCurrentVersion(info.name() + "." + info.currentBuildId());
+        }
+        return routing.build();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static WorkerDeploymentInfo.WorkerDeploymentVersionSummary versionSummary(String deployment,
+                                                                                       Versioning.VersionInfo v) {
+        WorkerDeploymentInfo.WorkerDeploymentVersionSummary.Builder summary =
+                WorkerDeploymentInfo.WorkerDeploymentVersionSummary.newBuilder()
+                        .setVersion(deployment + "." + v.buildId())
+                        .setDeploymentVersion(version(deployment, v.buildId()))
+                        .setStatus(v.status())
+                        .setCreateTime(Timestamps.fromMillis(v.firstPollMs()));
+        if (v.currentSinceMs() > 0) {
+            summary.setCurrentSinceTime(Timestamps.fromMillis(v.currentSinceMs()));
+        }
+        if (v.status() == WorkerDeploymentVersionStatus.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING) {
+            summary.setDrainageStatus(VersionDrainageStatus.VERSION_DRAINAGE_STATUS_DRAINING);
+        } else if (v.status() == WorkerDeploymentVersionStatus.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED) {
+            summary.setDrainageStatus(VersionDrainageStatus.VERSION_DRAINAGE_STATUS_DRAINED);
+        }
+        return summary.build();
+    }
+
+    private static WorkerDeploymentVersion version(String deployment, String buildId) {
+        return WorkerDeploymentVersion.newBuilder().setDeploymentName(deployment).setBuildId(buildId).build();
     }
 
     private Namespaces.Namespace namespace(String name) {

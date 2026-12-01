@@ -105,6 +105,10 @@ final class CrossExecution {
         r.parentWorkflowId = ms.workflowId;
         r.parentRunId = ms.runId;
         r.parentInitiatedEventId = ci.initiatedEventId;
+        if (ms.buildId != null && r.taskQueue.equals(ms.taskQueue)) {
+            r.buildId = ms.buildId;
+            r.deploymentName = ms.deploymentName;
+        }
         r.rootWorkflowId = ms.rootRunId != null ? ms.rootWorkflowId : ms.workflowId;
         r.rootRunId = ms.rootRunId != null ? ms.rootRunId : ms.runId;
         Mutation child = ops.createRun(parent.tx, r, null);

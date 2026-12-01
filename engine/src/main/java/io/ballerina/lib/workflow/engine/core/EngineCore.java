@@ -30,7 +30,9 @@ public final class EngineCore implements AutoCloseable {
     private final Notifier notifier;
     private final Visibility visibility;
 
-    public EngineCore(Database db, String engineId) {
+    private final Versioning versioning;
+
+    public EngineCore(Database db, String engineId, io.ballerina.lib.workflow.engine.ReplayVerifier verifier) {
         ExecutionStore store = new ExecutionStore();
         Notifier notifier = new Notifier();
         this.notifier = notifier;
@@ -40,15 +42,30 @@ public final class EngineCore implements AutoCloseable {
         this.timers = new TimerProcessor(db, store, history, engineId);
         this.searchAttributes = new SearchAttributeIndex(db);
         this.visibility = new Visibility(db, searchAttributes);
+        this.versioning = new Versioning(db, store, history, engineId, verifier);
+        history.setStickyPolicy(versioning::stickyUsable);
     }
 
     public void start() {
         timers.start();
+        versioning.start();
+    }
+
+    public Versioning versioning() {
+        return versioning;
+    }
+
+    // The claim filter for a poll from a worker with these deployment options.
+    public java.util.function.Supplier<ExecutionStore.BuildFilter> buildFilter(String namespaceId,
+            io.temporal.api.deployment.v1.WorkerDeploymentOptions options) {
+        return () -> versioning.filterFor(namespaceId, options);
     }
 
     // A wake-up key published by a committed transaction, from this engine or, through Postgres, another one.
     public void onPublished(String key) {
-        if (Notifier.TIMERS_KEY.equals(key)) {
+        if (key.startsWith("deploy|")) {
+            versioning.onDeploymentChanged(key);
+        } else if (Notifier.TIMERS_KEY.equals(key)) {
             timers.timerAdded(0);
         } else if (Notifier.isQueueKey(key)) {
             notifier.signalOne(key);
@@ -79,6 +96,7 @@ public final class EngineCore implements AutoCloseable {
 
     @Override
     public void close() {
+        versioning.close();
         timers.close();
     }
 }

@@ -88,7 +88,7 @@ public final class Engine implements AutoCloseable {
             if (db.dialect() == Dialect.SQLITE) {
                 acquireSqliteLock();
             }
-            core = new EngineCore(db, engineId);
+            core = new EngineCore(db, engineId, config.replayVerifier);
             EngineCore started = core;
             db.setPublishListener(started::onPublished);
             if (db.dialect() == Dialect.POSTGRES) {
@@ -116,6 +116,14 @@ public final class Engine implements AutoCloseable {
             close();
             throw e;
         }
+    }
+
+    public io.ballerina.lib.workflow.engine.core.Versioning versioning() {
+        return core.versioning();
+    }
+
+    public io.ballerina.lib.workflow.engine.core.Namespaces.Namespace namespace(String name) {
+        return core.namespaces().resolve(name);
     }
 
     // A channel to this engine for the Temporal SDK (WorkflowServiceStubsOptions.setChannel).
@@ -234,6 +242,7 @@ public final class Engine implements AutoCloseable {
         private long retentionMs = TimeUnit.DAYS.toMillis(3);
         private long maxPollMs = 60_000;
         private boolean manageSchema = true;
+        private ReplayVerifier replayVerifier;
 
         public Builder postgres(String jdbcUrl, String user, String password) {
             this.jdbcUrl = Objects.requireNonNull(jdbcUrl);
@@ -276,6 +285,12 @@ public final class Engine implements AutoCloseable {
 
         public Builder manageSchema(boolean manageSchema) {
             this.manageSchema = manageSchema;
+            return this;
+        }
+
+        // Enables the safe upgrade of pinned runs to a new current version (see ReplayVerifier).
+        public Builder replayVerifier(ReplayVerifier verifier) {
+            this.replayVerifier = verifier;
             return this;
         }
 

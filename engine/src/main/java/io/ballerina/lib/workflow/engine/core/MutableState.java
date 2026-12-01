@@ -46,8 +46,13 @@ public final class MutableState extends Extensible {
     // Started event id of the last completed workflow task (previous_started_event_id for the SDK).
     public long previousStartedEventId;
     public String stickyQueue;
+    // Build of the worker that owns the sticky queue.
+    public String stickyBuildId;
     public long stickyScheduleToStartMs;
+    // Build id the run is pinned to; null while unpinned or auto-upgrading (its tasks go to the current version).
     public String buildId;
+    public String deploymentName;
+    public int versioningBehavior;
     public long executionExpirationMs;
     public boolean cancelRequested;
     public String parentNamespaceId;

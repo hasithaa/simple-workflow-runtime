@@ -41,6 +41,8 @@ import io.temporal.api.enums.v1.QueryRejectCondition;
 import io.temporal.api.enums.v1.RetryState;
 import io.temporal.api.enums.v1.TimeoutType;
 import io.temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage;
+import io.temporal.api.enums.v1.VersioningBehavior;
+import io.temporal.api.enums.v1.WorkerVersioningMode;
 import io.temporal.api.enums.v1.WorkflowExecutionStatus;
 import io.temporal.api.enums.v1.WorkflowIdConflictPolicy;
 import io.temporal.api.enums.v1.WorkflowIdReusePolicy;
@@ -129,6 +131,10 @@ public final class HistoryEngine {
 
     void setTimerHint(TimerHint hint) {
         ops.setTimerHint(hint);
+    }
+
+    void setStickyPolicy(java.util.function.Predicate<MutableState> policy) {
+        ops.setStickyPolicy(policy);
     }
 
     @FunctionalInterface
@@ -452,7 +458,8 @@ public final class HistoryEngine {
         MutableState ms = loaded.state();
         MutableState.WorkflowTaskInfo wt = ms.workflowTask;
         if (wt == null || wt.scheduledEventId != task.scheduledEventId() || wt.attempt != task.attempt()
-                || wt.startedEventId != 0 || !task.taskQueue().equals(wt.taskQueue)) {
+                || wt.startedEventId != 0 || !task.taskQueue().equals(wt.taskQueue)
+                || !java.util.Objects.equals(ms.buildId, task.buildId())) {
             return null;
         }
         Mutation m = new Mutation(tx, ms);
@@ -519,6 +526,7 @@ public final class HistoryEngine {
                             .setMeteringMetadata(req.getMeteringMetadata())));
             ms.previousStartedEventId = wt.startedEventId;
             ms.workflowTask = null;
+            pin(ms, req);
             // A query held while this task ran is now eligible; wake a poller of the normal queue for it.
             m.wakeKeys.add(Notifier.queueKey(ms.namespaceId, ms.taskQueue, ExecutionStore.TASK_WORKFLOW));
             if (req.hasStickyAttributes() && !req.getStickyAttributes().getWorkerTaskQueue().getName().isEmpty()) {
@@ -549,6 +557,51 @@ public final class HistoryEngine {
                 }
             }
             return null;
+        });
+    }
+
+    // A versioned worker reports the run's behavior with each completed task: PINNED keeps the run's tasks (and
+    // its activities and queries) on that build; AUTO_UPGRADE sends them to the current version.
+    private static void pin(MutableState ms, RespondWorkflowTaskCompletedRequest req) {
+        var options = req.getDeploymentOptions();
+        if (options.getWorkerVersioningMode() != WorkerVersioningMode.WORKER_VERSIONING_MODE_VERSIONED
+                || options.getBuildId().isEmpty()) {
+            return;
+        }
+        ms.deploymentName = options.getDeploymentName();
+        ms.versioningBehavior = req.getVersioningBehaviorValue();
+        ms.stickyBuildId = options.getBuildId();
+        if (req.getVersioningBehavior() == VersioningBehavior.VERSIONING_BEHAVIOR_PINNED) {
+            if (ms.buildId == null) {
+                ms.buildId = options.getBuildId();
+            }
+        } else if (req.getVersioningBehavior() == VersioningBehavior.VERSIONING_BEHAVIOR_AUTO_UPGRADE) {
+            ms.buildId = null;
+        }
+    }
+
+    // Safe upgrade: moves a run pinned to one version onto another, if it has not changed since its history was
+    // verified there. Waiting tasks are queued again for the new version; rows for the old one turn stale.
+    boolean repin(String namespaceId, String runId, String fromBuild, String toBuild, long verifiedNextEventId) {
+        return mutate(namespaceId, runId, m -> {
+            MutableState ms = m.ms;
+            if (!ms.isRunning() || !fromBuild.equals(ms.buildId) || ms.nextEventId != verifiedNextEventId
+                    || ms.workflowTaskStarted()) {
+                return false;
+            }
+            ms.buildId = toBuild;
+            MutableState.WorkflowTaskInfo wt = ms.workflowTask;
+            boolean wasSticky = wt != null && wt.sticky;
+            ops.resetSticky(m);
+            if (wt != null && !wasSticky && wt.startedEventId == 0) {
+                ops.task(m, wt.taskQueue, ExecutionStore.TASK_WORKFLOW, wt.scheduledEventId, wt.attempt, 0);
+            }
+            for (MutableState.ActivityInfo ai : ms.activities.values()) {
+                if (ai.startedMs == 0) {
+                    ops.task(m, ai.taskQueue, ExecutionStore.TASK_ACTIVITY, ai.scheduledEventId, ai.attempt, 0);
+                }
+            }
+            return true;
         });
     }
 
@@ -606,7 +659,8 @@ public final class HistoryEngine {
         }
         MutableState ms = loaded.state();
         MutableState.ActivityInfo ai = ms.activities.get(task.scheduledEventId());
-        if (ai == null || ai.attempt != task.attempt() || ai.startedMs != 0) {
+        if (ai == null || ai.attempt != task.attempt() || ai.startedMs != 0
+                || !java.util.Objects.equals(ms.buildId, task.buildId())) {
             return null;
         }
         Mutation m = new Mutation(tx, ms);

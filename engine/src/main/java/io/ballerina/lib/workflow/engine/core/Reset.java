@@ -144,6 +144,8 @@ final class Reset {
         return startedId;
     }
 
+    // reset_reapply_type is deprecated in favour of exclude types, but older clients still send NONE.
+    @SuppressWarnings("deprecation")
     private static boolean reapplySignals(ResetWorkflowExecutionRequest req) {
         if (req.getResetReapplyType() == ResetReapplyType.RESET_REAPPLY_TYPE_NONE) {
             return false;

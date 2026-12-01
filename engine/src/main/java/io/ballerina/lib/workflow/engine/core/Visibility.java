@@ -238,6 +238,15 @@ public final class Visibility {
                     .setParentExecution(WorkflowExecution.newBuilder()
                             .setWorkflowId(ms.parentWorkflowId).setRunId(ms.parentRunId));
         }
+        if (ms.deploymentName != null) {
+            var versioning = io.temporal.api.workflow.v1.WorkflowExecutionVersioningInfo.newBuilder()
+                    .setBehaviorValue(ms.versioningBehavior);
+            if (ms.buildId != null) {
+                versioning.setDeploymentVersion(io.temporal.api.deployment.v1.WorkerDeploymentVersion.newBuilder()
+                        .setDeploymentName(ms.deploymentName).setBuildId(ms.buildId));
+            }
+            info.setVersioningInfo(versioning);
+        }
         if (ms.rootRunId != null) {
             info.setRootExecution(WorkflowExecution.newBuilder()
                     .setWorkflowId(ms.rootWorkflowId).setRunId(ms.rootRunId));

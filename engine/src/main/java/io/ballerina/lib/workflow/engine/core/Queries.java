@@ -64,8 +64,9 @@ final class Queries {
     QueryWorkflowResponse run(MutableState ms, WorkflowQuery query, long deadlineMs) throws InterruptedException {
         long id = db.inTx(tx -> {
             long queryId = store.insertQuery(tx, ms.namespaceId, ms.runId, query.toByteArray());
+            // A pinned run's query must run on its version's code.
             store.insertTask(tx, ms.namespaceId, ms.taskQueue, ExecutionStore.TASK_QUERY, ms.workflowId, ms.runId,
-                    queryId, 0, null, 0);
+                    queryId, 0, ms.buildId, 0);
             String queueKey = Notifier.queueKey(ms.namespaceId, ms.taskQueue, ExecutionStore.TASK_WORKFLOW);
             tx.publish(queueKey);
             return queryId;
@@ -121,10 +122,15 @@ final class Queries {
             return null;
         }
         MutableState ms = loaded.state();
-        // A scheduled task carries events the worker has not applied yet; answer once it completes.
-        if (ms.isRunning() && ms.workflowTask != null) {
+        // A scheduled task carries events the worker has not applied yet; answer once it completes. A run pinned
+        // (or moved) after the query was queued gets it queued again for its version.
+        boolean wrongVersion = !java.util.Objects.equals(ms.buildId, task.buildId());
+        if ((ms.isRunning() && ms.workflowTask != null) || wrongVersion) {
             store.insertTask(tx, task.namespaceId(), task.taskQueue(), ExecutionStore.TASK_QUERY, ms.workflowId,
-                    ms.runId, id, 0, null, DEFER_WHILE_TASK_PENDING_MS);
+                    ms.runId, id, 0, ms.buildId, wrongVersion ? 0 : DEFER_WHILE_TASK_PENDING_MS);
+            if (wrongVersion) {
+                tx.publish(Notifier.queueKey(ms.namespaceId, ms.taskQueue, ExecutionStore.TASK_WORKFLOW));
+            }
             return null;
         }
         store.setQueryState(tx, id, ExecutionStore.QUERY_PENDING, ExecutionStore.QUERY_DISPATCHED, null);

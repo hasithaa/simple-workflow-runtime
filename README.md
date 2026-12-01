@@ -14,7 +14,7 @@ Design: [docs/design.md](docs/design.md).
 
 ## Status
 
-M1 (core loop), M2 (workflow interaction) and M3 (visibility, reset, throughput) are done. Working against the real
+M1 (core loop), M2 (workflow interaction), M3 (visibility, reset, throughput) and M4 (worker versioning) are done. Working against the real
 Temporal Java SDK 1.32 on both databases:
 
 - start with id reuse and conflict policies, request-id dedup, signal-with-start, cancel and terminate
@@ -32,11 +32,16 @@ Temporal Java SDK 1.32 on both databases:
   updates are answered by whichever engine has the worker, and an engine killed mid-activity is recovered
 - rolling-deployment safety between engine versions: unknown state fields and timer kinds are preserved, and a newer
   schema refuses an older engine
+- worker versioning (Temporal Worker Deployments): automatic or manual promotion, runs pinned to their version for
+  workflow, activity and query tasks, auto-upgrade runs, safe upgrade of pinned runs by replay on the new code, and
+  `CURRENT`/`DRAINING`/`DRAINED` status per version
 
 Throughput numbers and how to measure them: [docs/design.md](docs/design.md#9-throughput)
 (`./gradlew :engine:benchmark -Pargs="postgres 1000 3 2"`).
 
-Next (M4): worker versioning, with build-id routing for workflow, query, update and activity tasks.
+Next (M5): a load and verification framework: templated workflows, a seeded load driver with fault patterns
+(reordered, duplicate, late and partial events, wrong correlation, crashes, rollouts) and a verifier that checks every
+run from the database contents. See [docs/design.md](docs/design.md#17-load-and-verification-framework-m5).
 
 ## Use
 

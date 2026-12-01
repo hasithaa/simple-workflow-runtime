@@ -39,6 +39,8 @@ dependencies {
     implementation "org.slf4j:slf4j-api:${slf4jVersion}"
 
     testImplementation "io.temporal:temporal-sdk:${temporalSdkVersion}"
+    // WorkflowReplayer, used by the safe-upgrade replay check in tests.
+    testImplementation "io.temporal:temporal-testing:${temporalSdkVersion}"
     testImplementation platform("org.junit:junit-bom:${junitVersion}")
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'

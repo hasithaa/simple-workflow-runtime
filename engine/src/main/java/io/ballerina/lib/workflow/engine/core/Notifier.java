@@ -61,7 +61,8 @@ final class Notifier {
     }
 
     // Wakes one waiter on a task queue. A poller that claims a task passes the wake-up on, so a burst of tasks
-    // still fans out while a single task does not send every idle poller to the database.
+    // still fans out while a single task does not send every idle poller to the database. A woken poller that may
+    // not take the task (another version's) passes it on too, at most once around the waiters.
     void signalOne(String key) {
         Signal s = signals.get(key);
         if (s == null) {
@@ -70,25 +71,8 @@ final class Notifier {
         s.lock.lock();
         try {
             s.pending = true;
+            s.hops = Math.max(1, s.waiters);
             s.changed.signal();
-        } finally {
-            s.lock.unlock();
-        }
-    }
-
-    // Waits for signalOne or the timeout; returns at once if a wake-up is pending.
-    void awaitOne(String key, long timeoutMs) throws InterruptedException {
-        if (timeoutMs <= 0) {
-            return;
-        }
-        Signal s = slot(key);
-        s.lock.lock();
-        try {
-            long remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-            while (!s.pending && remaining > 0) {
-                remaining = s.changed.awaitNanos(remaining);
-            }
-            s.pending = false;
         } finally {
             s.lock.unlock();
         }
@@ -111,6 +95,49 @@ final class Notifier {
         }
     }
 
+    // Passes a wake-up the caller could not use to the next waiter, within the hop budget of the last signal.
+    void passOn(String key) {
+        Signal s = signals.get(key);
+        if (s == null) {
+            return;
+        }
+        s.lock.lock();
+        try {
+            if (s.hops > 1) {
+                s.hops--;
+                s.pending = true;
+                s.changed.signal();
+            }
+        } finally {
+            s.lock.unlock();
+        }
+    }
+
+    // Waits for signalOne or the timeout; returns whether it was woken by a signal.
+    boolean awaitOne(String key, long timeoutMs) throws InterruptedException {
+        if (timeoutMs <= 0) {
+            return false;
+        }
+        Signal s = slot(key);
+        s.lock.lock();
+        try {
+            long remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            s.waiters++;
+            try {
+                while (!s.pending && remaining > 0) {
+                    remaining = s.changed.awaitNanos(remaining);
+                }
+            } finally {
+                s.waiters--;
+            }
+            boolean signalled = s.pending;
+            s.pending = false;
+            return signalled;
+        } finally {
+            s.lock.unlock();
+        }
+    }
+
     private Signal slot(String key) {
         return signals.computeIfAbsent(key, k -> new Signal());
     }
@@ -120,5 +147,7 @@ final class Notifier {
         final Condition changed = lock.newCondition();
         volatile long version;
         boolean pending;
+        int waiters;
+        int hops;
     }
 }

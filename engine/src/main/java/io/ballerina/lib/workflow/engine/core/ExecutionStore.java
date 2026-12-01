@@ -73,7 +73,20 @@ final class ExecutionStore {
     }
 
     record TaskRow(long id, String namespaceId, String taskQueue, int kind, String workflowId, String runId,
-                   long scheduledEventId, int attempt) {
+                   long scheduledEventId, int attempt, String buildId) {
+    }
+
+    // Which tasks a poller may claim: an unversioned worker takes unversioned tasks; a versioned worker takes tasks
+    // pinned to its build, plus unpinned ones while its build is the deployment's current version.
+    public record BuildFilter(String buildId, boolean current) {
+        static final BuildFilter UNVERSIONED = new BuildFilter(null, false);
+
+        String sql() {
+            if (buildId == null) {
+                return " AND build_id IS NULL";
+            }
+            return current ? " AND (build_id IS NULL OR build_id = ?)" : " AND build_id = ?";
+        }
     }
 
     record TimerRow(long id, String namespaceId, String workflowId, String runId, int kind, long refId,
@@ -251,25 +264,30 @@ final class ExecutionStore {
 
     // Locks and deletes the oldest visible task of a queue; concurrent claimers skip it on Postgres.
     TaskRow claimTask(Tx tx, String namespaceId, String taskQueue, int kind) throws SQLException {
-        return claimTask(tx, namespaceId, taskQueue, kind, kind);
+        return claimTask(tx, namespaceId, taskQueue, kind, kind, BuildFilter.UNVERSIONED);
     }
 
-    TaskRow claimTask(Tx tx, String namespaceId, String taskQueue, int kind, int otherKind) throws SQLException {
-        String sql = "SELECT id, kind, workflow_id, run_id, scheduled_event_id, attempt FROM wf_tasks"
+    TaskRow claimTask(Tx tx, String namespaceId, String taskQueue, int kind, int otherKind, BuildFilter build)
+            throws SQLException {
+        String sql = "SELECT id, kind, workflow_id, run_id, scheduled_event_id, attempt, build_id FROM wf_tasks"
                 + " WHERE namespace_id = ? AND task_queue = ? AND kind IN (?, ?) AND visible_ms <= "
-                + tx.dialect().nowMillis() + " ORDER BY visible_ms, id LIMIT 1" + tx.dialect().skipLocked();
+                + tx.dialect().nowMillis() + build.sql() + " ORDER BY visible_ms, id LIMIT 1"
+                + tx.dialect().skipLocked();
         TaskRow row;
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setString(1, namespaceId);
             ps.setString(2, taskQueue);
             ps.setInt(3, kind);
             ps.setInt(4, otherKind);
+            if (build.buildId() != null) {
+                ps.setString(5, build.buildId());
+            }
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
                     return null;
                 }
                 row = new TaskRow(rs.getLong(1), namespaceId, taskQueue, rs.getInt(2), rs.getString(3),
-                        rs.getString(4), rs.getLong(5), rs.getInt(6));
+                        rs.getString(4), rs.getLong(5), rs.getInt(6), rs.getString(7));
             }
         }
         try (PreparedStatement ps = tx.connection().prepareStatement("DELETE FROM wf_tasks WHERE id = ?")) {
