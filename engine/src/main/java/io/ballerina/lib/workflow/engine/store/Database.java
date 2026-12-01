@@ -1,0 +1,209 @@
+/*
+ * Copyright (c) 2026, WSO2 LLC. (http://www.wso2.com).
+ *
+ * WSO2 LLC. licenses this file to you under the Apache License,
+ * Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package io.ballerina.lib.workflow.engine.store;
+
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.sqlite.SQLiteConfig;
+import org.sqlite.SQLiteDataSource;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.locks.ReentrantLock;
+
+// Connection pool and transaction runner shared by the engine.
+public final class Database implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(Database.class);
+    private static final int MAX_TX_ATTEMPTS = 8;
+
+    private final HikariDataSource dataSource;
+    private final Dialect dialect;
+    // SQLite has one writer per file; queue writers in the JVM instead of spinning on SQLITE_BUSY.
+    private final ReentrantLock writeLock;
+
+    private Database(HikariDataSource dataSource, Dialect dialect) {
+        this.dataSource = dataSource;
+        this.dialect = dialect;
+        this.writeLock = dialect == Dialect.SQLITE ? new ReentrantLock(true) : null;
+    }
+
+    public static Database postgres(String jdbcUrl, String user, String password, int poolSize) {
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(jdbcUrl);
+        config.setUsername(user);
+        config.setPassword(password);
+        config.setMaximumPoolSize(poolSize);
+        config.setAutoCommit(true);
+        config.setPoolName("wf-engine-pg");
+        config.setTransactionIsolation("TRANSACTION_READ_COMMITTED");
+        return new Database(new HikariDataSource(config), Dialect.POSTGRES);
+    }
+
+    public static Database sqlite(String path) {
+        SQLiteConfig sqliteConfig = new SQLiteConfig();
+        sqliteConfig.setJournalMode(SQLiteConfig.JournalMode.WAL);
+        sqliteConfig.setSynchronous(SQLiteConfig.SynchronousMode.NORMAL);
+        sqliteConfig.setBusyTimeout(30_000);
+        sqliteConfig.setTransactionMode(SQLiteConfig.TransactionMode.IMMEDIATE);
+        sqliteConfig.enforceForeignKeys(false);
+        SQLiteDataSource sqlite = new SQLiteDataSource(sqliteConfig);
+        sqlite.setUrl("jdbc:sqlite:" + path);
+        HikariConfig config = new HikariConfig();
+        config.setDataSource(sqlite);
+        config.setMaximumPoolSize(4);
+        config.setAutoCommit(true);
+        config.setPoolName("wf-engine-sqlite");
+        return new Database(new HikariDataSource(config), Dialect.SQLITE);
+    }
+
+    public Dialect dialect() {
+        return dialect;
+    }
+
+    public void applySchema() {
+        String script;
+        try (InputStream in = Database.class.getResourceAsStream(dialect.schemaResource())) {
+            if (in == null) {
+                throw new IllegalStateException("missing schema resource " + dialect.schemaResource());
+            }
+            script = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalStateException("cannot read schema", e);
+        }
+        inTx(tx -> {
+            try (Statement st = tx.connection().createStatement()) {
+                for (String sql : splitStatements(script)) {
+                    st.execute(sql);
+                }
+            }
+            return null;
+        });
+    }
+
+    // Runs fn in one transaction, retrying on CAS conflicts and retryable database errors.
+    public <T> T inTx(TxFunction<T> fn) {
+        for (int attempt = 1; ; attempt++) {
+            Tx tx = null;
+            boolean locked = false;
+            try (Connection conn = dataSource.getConnection()) {
+                if (writeLock != null) {
+                    writeLock.lock();
+                    locked = true;
+                }
+                conn.setAutoCommit(false);
+                tx = new Tx(conn, dialect);
+                T result;
+                try {
+                    result = fn.apply(tx);
+                    conn.commit();
+                } catch (Throwable t) {
+                    rollbackQuietly(conn);
+                    throw t;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
+                if (locked) {
+                    writeLock.unlock();
+                    locked = false;
+                }
+                for (Runnable action : tx.afterCommitActions()) {
+                    runQuietly(action);
+                }
+                return result;
+            } catch (ConflictException e) {
+                if (attempt >= MAX_TX_ATTEMPTS) {
+                    throw e;
+                }
+            } catch (SQLException e) {
+                if (!dialect.isRetryable(e) || attempt >= MAX_TX_ATTEMPTS) {
+                    throw new StoreException(e);
+                }
+            } finally {
+                if (locked) {
+                    writeLock.unlock();
+                }
+            }
+            backoff(attempt);
+        }
+    }
+
+    // Runs fn on an auto-commit connection; for reads that need no transaction.
+    public <T> T read(TxFunction<T> fn) {
+        try (Connection conn = dataSource.getConnection()) {
+            return fn.apply(new Tx(conn, dialect));
+        } catch (SQLException e) {
+            throw new StoreException(e);
+        }
+    }
+
+    @Override
+    public void close() {
+        dataSource.close();
+    }
+
+    private static void backoff(int attempt) {
+        try {
+            Thread.sleep(ThreadLocalRandom.current().nextLong(1, 5L * attempt));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new StoreException(new SQLException("interrupted"));
+        }
+    }
+
+    private static void rollbackQuietly(Connection conn) {
+        try {
+            conn.rollback();
+        } catch (SQLException e) {
+            LOG.warn("rollback failed", e);
+        }
+    }
+
+    private static void runQuietly(Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException e) {
+            LOG.warn("after-commit action failed", e);
+        }
+    }
+
+    private static String[] splitStatements(String script) {
+        StringBuilder sb = new StringBuilder();
+        for (String line : script.split("\n")) {
+            if (!line.trim().startsWith("--")) {
+                sb.append(line).append('\n');
+            }
+        }
+        return java.util.Arrays.stream(sb.toString().split(";"))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .toArray(String[]::new);
+    }
+
+    @FunctionalInterface
+    public interface TxFunction<T> {
+        T apply(Tx tx) throws SQLException;
+    }
+}

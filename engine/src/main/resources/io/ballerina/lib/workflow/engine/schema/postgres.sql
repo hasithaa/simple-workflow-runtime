@@ -1,0 +1,94 @@
+-- Copyright (c) 2026, WSO2 LLC. (http://www.wso2.com).
+--
+-- WSO2 LLC. licenses this file to you under the Apache License,
+-- Version 2.0 (the "License"); you may not use this file except
+-- in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--    http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing,
+-- software distributed under the License is distributed on an
+-- "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+-- KIND, either express or implied. See the License for the
+-- specific language governing permissions and limitations
+-- under the License.
+
+CREATE TABLE IF NOT EXISTS wf_schema_version (
+    version INT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wf_namespaces (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL UNIQUE,
+    retention_ms BIGINT NOT NULL,
+    created_ms   BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wf_executions (
+    namespace_id  TEXT NOT NULL,
+    run_id        TEXT NOT NULL,
+    workflow_id   TEXT NOT NULL,
+    workflow_type TEXT NOT NULL,
+    task_queue    TEXT NOT NULL,
+    status        INT NOT NULL,
+    next_event_id BIGINT NOT NULL,
+    db_version    BIGINT NOT NULL,
+    state         BYTEA NOT NULL,
+    start_ms      BIGINT NOT NULL,
+    close_ms      BIGINT,
+    build_id      TEXT,
+    PRIMARY KEY (namespace_id, run_id)
+);
+CREATE INDEX IF NOT EXISTS wf_executions_by_workflow ON wf_executions (namespace_id, workflow_id);
+
+CREATE TABLE IF NOT EXISTS wf_current_executions (
+    namespace_id TEXT NOT NULL,
+    workflow_id  TEXT NOT NULL,
+    run_id       TEXT NOT NULL,
+    status       INT NOT NULL,
+    request_id   TEXT,
+    PRIMARY KEY (namespace_id, workflow_id)
+);
+
+CREATE TABLE IF NOT EXISTS wf_history (
+    namespace_id   TEXT NOT NULL,
+    run_id         TEXT NOT NULL,
+    first_event_id BIGINT NOT NULL,
+    last_event_id  BIGINT NOT NULL,
+    data           BYTEA NOT NULL,
+    PRIMARY KEY (namespace_id, run_id, first_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS wf_tasks (
+    id                 BIGSERIAL PRIMARY KEY,
+    namespace_id       TEXT NOT NULL,
+    task_queue         TEXT NOT NULL,
+    kind               SMALLINT NOT NULL,
+    workflow_id        TEXT NOT NULL,
+    run_id             TEXT NOT NULL,
+    scheduled_event_id BIGINT NOT NULL,
+    attempt            INT NOT NULL,
+    build_id           TEXT,
+    visible_ms         BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS wf_tasks_claim ON wf_tasks (namespace_id, task_queue, kind, visible_ms, id);
+
+CREATE TABLE IF NOT EXISTS wf_timers (
+    id           BIGSERIAL PRIMARY KEY,
+    namespace_id TEXT NOT NULL,
+    workflow_id  TEXT NOT NULL,
+    run_id       TEXT NOT NULL,
+    kind         SMALLINT NOT NULL,
+    ref_id       BIGINT NOT NULL,
+    ref_text     TEXT,
+    attempt      INT NOT NULL,
+    due_ms       BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS wf_timers_due ON wf_timers (due_ms, id);
+
+CREATE TABLE IF NOT EXISTS wf_engine_lock (
+    id           INT PRIMARY KEY,
+    owner        TEXT NOT NULL,
+    heartbeat_ms BIGINT NOT NULL
+);

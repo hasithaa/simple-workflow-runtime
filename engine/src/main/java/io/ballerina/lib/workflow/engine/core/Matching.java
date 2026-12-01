@@ -1,0 +1,118 @@
+/*
+ * Copyright (c) 2026, WSO2 LLC. (http://www.wso2.com).
+ *
+ * WSO2 LLC. licenses this file to you under the Apache License,
+ * Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package io.ballerina.lib.workflow.engine.core;
+
+import io.ballerina.lib.workflow.engine.store.Database;
+import io.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse;
+import io.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse;
+
+import java.util.function.BooleanSupplier;
+
+// Long polls: claim a task row, or wait for a local wake-up or the next database poll.
+public final class Matching {
+    private static final int STALE_ROWS_PER_TX = 32;
+    private static final long MIN_POLL_MS = 25;
+    private static final long MAX_POLL_MS = 1000;
+
+    private final Database db;
+    private final ExecutionStore store;
+    private final HistoryEngine history;
+    private final Notifier notifier;
+
+    Matching(Database db, ExecutionStore store, HistoryEngine history, Notifier notifier) {
+        this.db = db;
+        this.store = store;
+        this.history = history;
+        this.notifier = notifier;
+    }
+
+    // A poll whose caller has gone stops before claiming, so no task is started for a dead connection.
+    public PollWorkflowTaskQueueResponse pollWorkflowTask(String namespaceId, String taskQueue, String identity,
+                                                          long deadlineMs, BooleanSupplier cancelled)
+            throws InterruptedException {
+        String key = Notifier.queueKey(namespaceId, taskQueue, ExecutionStore.TASK_WORKFLOW);
+        long wait = MIN_POLL_MS;
+        while (true) {
+            if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("poll cancelled");
+            }
+            long seen = notifier.version(key);
+            HistoryEngine.WorkflowTaskStart start = db.inTx(tx -> {
+                for (int i = 0; i < STALE_ROWS_PER_TX; i++) {
+                    ExecutionStore.TaskRow row = store.claimTask(tx, namespaceId, taskQueue,
+                            ExecutionStore.TASK_WORKFLOW);
+                    if (row == null) {
+                        return null;
+                    }
+                    HistoryEngine.WorkflowTaskStart s = history.recordWorkflowTaskStarted(tx, row, identity);
+                    if (s != null) {
+                        return s;
+                    }
+                }
+                return null;
+            });
+            if (start != null) {
+                return history.workflowTaskResponse(start);
+            }
+            long remaining = deadlineMs - System.currentTimeMillis();
+            if (remaining <= 0) {
+                return PollWorkflowTaskQueueResponse.getDefaultInstance();
+            }
+            notifier.await(key, seen, Math.min(remaining, wait));
+            wait = Math.min(MAX_POLL_MS, wait * 2);
+        }
+    }
+
+    public PollActivityTaskQueueResponse pollActivityTask(String namespaceId, String namespaceName, String taskQueue,
+                                                          String identity, long deadlineMs, BooleanSupplier cancelled)
+            throws InterruptedException {
+        String key = Notifier.queueKey(namespaceId, taskQueue, ExecutionStore.TASK_ACTIVITY);
+        long wait = MIN_POLL_MS;
+        while (true) {
+            if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("poll cancelled");
+            }
+            long seen = notifier.version(key);
+            PollActivityTaskQueueResponse response = db.inTx(tx -> {
+                for (int i = 0; i < STALE_ROWS_PER_TX; i++) {
+                    ExecutionStore.TaskRow row = store.claimTask(tx, namespaceId, taskQueue,
+                            ExecutionStore.TASK_ACTIVITY);
+                    if (row == null) {
+                        return null;
+                    }
+                    PollActivityTaskQueueResponse r = history.recordActivityTaskStarted(tx, row, identity,
+                            namespaceName);
+                    if (r != null) {
+                        return r;
+                    }
+                }
+                return null;
+            });
+            if (response != null) {
+                return response;
+            }
+            long remaining = deadlineMs - System.currentTimeMillis();
+            if (remaining <= 0) {
+                return PollActivityTaskQueueResponse.getDefaultInstance();
+            }
+            notifier.await(key, seen, Math.min(remaining, wait));
+            wait = Math.min(MAX_POLL_MS, wait * 2);
+        }
+    }
+}

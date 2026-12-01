@@ -1,0 +1,272 @@
+/*
+ * Copyright (c) 2026, WSO2 LLC. (http://www.wso2.com).
+ *
+ * WSO2 LLC. licenses this file to you under the Apache License,
+ * Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package io.ballerina.lib.workflow.engine;
+
+import io.ballerina.lib.workflow.engine.core.EngineCore;
+import io.ballerina.lib.workflow.engine.frontend.WorkflowServiceImpl;
+import io.ballerina.lib.workflow.engine.store.Database;
+import io.ballerina.lib.workflow.engine.store.Dialect;
+import io.grpc.ManagedChannel;
+import io.grpc.Server;
+import io.grpc.inprocess.InProcessChannelBuilder;
+import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.protobuf.services.HealthStatusManager;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+// An embedded workflow engine serving the Temporal API in-process. Several engines may share one Postgres database.
+public final class Engine implements AutoCloseable {
+    public static final String VERSION = "0.1.0";
+    private static final Logger LOG = LoggerFactory.getLogger(Engine.class);
+    private static final String HEALTH_SERVICE = "temporal.api.workflowservice.v1.WorkflowService";
+    private static final long SQLITE_LOCK_STALE_MS = 30_000;
+
+    private final Builder config;
+    private final String engineId;
+    private Database db;
+    private EngineCore core;
+    private Server server;
+    private ExecutorService rpcExecutor;
+    private ScheduledExecutorService housekeeping;
+
+    private Engine(Builder config) {
+        this.config = config;
+        this.engineId = config.engineId != null ? config.engineId : UUID.randomUUID().toString();
+    }
+
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    public String engineId() {
+        return engineId;
+    }
+
+    public synchronized Engine start() {
+        if (server != null) {
+            return this;
+        }
+        db = config.sqlitePath != null ? Database.sqlite(config.sqlitePath)
+                : Database.postgres(config.jdbcUrl, config.user, config.password, config.poolSize);
+        try {
+            if (config.manageSchema) {
+                db.applySchema();
+            }
+            if (db.dialect() == Dialect.SQLITE) {
+                acquireSqliteLock();
+            }
+            core = new EngineCore(db, engineId);
+            core.namespaces().register(config.namespace, config.retentionMs);
+            rpcExecutor = Executors.newVirtualThreadPerTaskExecutor();
+            HealthStatusManager health = new HealthStatusManager();
+            health.setStatus(HEALTH_SERVICE, io.grpc.health.v1.HealthCheckResponse.ServingStatus.SERVING);
+            server = InProcessServerBuilder.forName(serverName())
+                    .executor(rpcExecutor)
+                    .addService(new WorkflowServiceImpl(core, config.maxPollMs, "wf-engine-" + VERSION))
+                    .addService(health.getHealthService())
+                    .build()
+                    .start();
+            core.start();
+            LOG.info("workflow engine {} started on {}", engineId, db.dialect());
+            return this;
+        } catch (IOException e) {
+            close();
+            throw new UncheckedIOException(e);
+        } catch (RuntimeException e) {
+            close();
+            throw e;
+        }
+    }
+
+    // A channel to this engine for the Temporal SDK (WorkflowServiceStubsOptions.setChannel).
+    public ManagedChannel newChannel() {
+        return InProcessChannelBuilder.forName(serverName()).directExecutor().build();
+    }
+
+    private String serverName() {
+        return "wf-engine-" + engineId;
+    }
+
+    @Override
+    public synchronized void close() {
+        // Interrupt handlers first: a long poll left running after shutdown could claim a task nobody receives.
+        if (server != null) {
+            server.shutdownNow();
+        }
+        if (rpcExecutor != null) {
+            rpcExecutor.shutdownNow();
+        }
+        if (server != null) {
+            try {
+                server.awaitTermination(5, TimeUnit.SECONDS);
+                if (rpcExecutor != null) {
+                    rpcExecutor.awaitTermination(5, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            server = null;
+        }
+        rpcExecutor = null;
+        if (core != null) {
+            core.close();
+            core = null;
+        }
+        if (housekeeping != null) {
+            housekeeping.shutdownNow();
+            housekeeping = null;
+            releaseSqliteLock();
+        }
+        if (db != null) {
+            db.close();
+            db = null;
+        }
+    }
+
+    // One engine per SQLite file: a lock row with a heartbeat refuses a second live engine.
+    private void acquireSqliteLock() {
+        db.inTx(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "SELECT owner, " + tx.dialect().nowMillis() + " - heartbeat_ms FROM wf_engine_lock WHERE id = 1")) {
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next() && !rs.getString(1).equals(engineId) && rs.getLong(2) < SQLITE_LOCK_STALE_MS) {
+                        throw new IllegalStateException("the SQLite database is in use by engine " + rs.getString(1)
+                                + "; clustering needs Postgres");
+                    }
+                }
+            }
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "INSERT INTO wf_engine_lock (id, owner, heartbeat_ms) VALUES (1, ?, " + tx.dialect().nowMillis()
+                            + ") ON CONFLICT (id) DO UPDATE SET owner = excluded.owner,"
+                            + " heartbeat_ms = excluded.heartbeat_ms")) {
+                ps.setString(1, engineId);
+                ps.executeUpdate();
+            }
+            return null;
+        });
+        housekeeping = Executors.newSingleThreadScheduledExecutor(r -> Thread.ofPlatform().daemon()
+                .name("wf-engine-lock-" + engineId).unstarted(r));
+        housekeeping.scheduleAtFixedRate(this::heartbeatSqliteLock, 10, 10, TimeUnit.SECONDS);
+    }
+
+    private void heartbeatSqliteLock() {
+        try {
+            db.inTx(tx -> {
+                try (PreparedStatement ps = tx.connection().prepareStatement("UPDATE wf_engine_lock SET heartbeat_ms = "
+                        + tx.dialect().nowMillis() + " WHERE id = 1 AND owner = ?")) {
+                    ps.setString(1, engineId);
+                    ps.executeUpdate();
+                }
+                return null;
+            });
+        } catch (RuntimeException e) {
+            LOG.warn("SQLite lock heartbeat failed", e);
+        }
+    }
+
+    private void releaseSqliteLock() {
+        try {
+            db.inTx(tx -> {
+                try (PreparedStatement ps = tx.connection().prepareStatement(
+                        "DELETE FROM wf_engine_lock WHERE id = 1 AND owner = ?")) {
+                    ps.setString(1, engineId);
+                    ps.executeUpdate();
+                }
+                return null;
+            });
+        } catch (RuntimeException e) {
+            LOG.warn("SQLite lock release failed", e);
+        }
+    }
+
+    public static final class Builder {
+        private String jdbcUrl;
+        private String user;
+        private String password;
+        private int poolSize = 16;
+        private String sqlitePath;
+        private String engineId;
+        private String namespace = "default";
+        private long retentionMs = TimeUnit.DAYS.toMillis(3);
+        private long maxPollMs = 60_000;
+        private boolean manageSchema = true;
+
+        public Builder postgres(String jdbcUrl, String user, String password) {
+            this.jdbcUrl = Objects.requireNonNull(jdbcUrl);
+            this.user = user;
+            this.password = password;
+            this.sqlitePath = null;
+            return this;
+        }
+
+        public Builder sqlite(String path) {
+            this.sqlitePath = Objects.requireNonNull(path);
+            this.jdbcUrl = null;
+            return this;
+        }
+
+        public Builder poolSize(int poolSize) {
+            this.poolSize = poolSize;
+            return this;
+        }
+
+        public Builder engineId(String engineId) {
+            this.engineId = engineId;
+            return this;
+        }
+
+        public Builder namespace(String namespace) {
+            this.namespace = namespace;
+            return this;
+        }
+
+        public Builder retention(long millis) {
+            this.retentionMs = millis;
+            return this;
+        }
+
+        public Builder maxPoll(long millis) {
+            this.maxPollMs = millis;
+            return this;
+        }
+
+        public Builder manageSchema(boolean manageSchema) {
+            this.manageSchema = manageSchema;
+            return this;
+        }
+
+        public Engine build() {
+            if (jdbcUrl == null && sqlitePath == null) {
+                throw new IllegalStateException("configure postgres(...) or sqlite(...)");
+            }
+            return new Engine(this);
+        }
+    }
+}

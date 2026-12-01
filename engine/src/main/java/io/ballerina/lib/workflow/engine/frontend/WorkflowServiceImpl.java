@@ -1,0 +1,286 @@
+/*
+ * Copyright (c) 2026, WSO2 LLC. (http://www.wso2.com).
+ *
+ * WSO2 LLC. licenses this file to you under the Apache License,
+ * Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package io.ballerina.lib.workflow.engine.frontend;
+
+import com.google.protobuf.util.Durations;
+import io.ballerina.lib.workflow.engine.core.EngineCore;
+import io.ballerina.lib.workflow.engine.core.Errors;
+import io.ballerina.lib.workflow.engine.core.HistoryEngine;
+import io.ballerina.lib.workflow.engine.core.Namespaces;
+import io.ballerina.lib.workflow.engine.core.TaskToken;
+import io.ballerina.lib.workflow.engine.store.StoreException;
+import io.grpc.Context;
+import io.grpc.Deadline;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.stub.StreamObserver;
+import io.temporal.api.enums.v1.NamespaceState;
+import io.temporal.api.namespace.v1.NamespaceConfig;
+import io.temporal.api.namespace.v1.NamespaceInfo;
+import io.temporal.api.workflowservice.v1.DescribeNamespaceRequest;
+import io.temporal.api.workflowservice.v1.DescribeNamespaceResponse;
+import io.temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse;
+import io.temporal.api.workflowservice.v1.GetSystemInfoRequest;
+import io.temporal.api.workflowservice.v1.GetSystemInfoResponse;
+import io.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest;
+import io.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse;
+import io.temporal.api.workflowservice.v1.PollActivityTaskQueueRequest;
+import io.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse;
+import io.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest;
+import io.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse;
+import io.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest;
+import io.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse;
+import io.temporal.api.workflowservice.v1.RegisterNamespaceRequest;
+import io.temporal.api.workflowservice.v1.RegisterNamespaceResponse;
+import io.temporal.api.workflowservice.v1.ResetStickyTaskQueueRequest;
+import io.temporal.api.workflowservice.v1.ResetStickyTaskQueueResponse;
+import io.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest;
+import io.temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse;
+import io.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest;
+import io.temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse;
+import io.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest;
+import io.temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse;
+import io.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest;
+import io.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse;
+import io.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest;
+import io.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse;
+import io.temporal.api.workflowservice.v1.ShutdownWorkerRequest;
+import io.temporal.api.workflowservice.v1.ShutdownWorkerResponse;
+import io.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest;
+import io.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse;
+import io.temporal.api.workflowservice.v1.WorkflowServiceGrpc;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.concurrent.TimeUnit;
+
+// The Temporal WorkflowService over the engine core. RPCs not overridden here answer UNIMPLEMENTED.
+public final class WorkflowServiceImpl extends WorkflowServiceGrpc.WorkflowServiceImplBase {
+    private static final Logger LOG = LoggerFactory.getLogger(WorkflowServiceImpl.class);
+    // Long polls return a little before the caller's deadline so the empty response still arrives.
+    private static final long DEADLINE_MARGIN_MS = 1000;
+
+    private final EngineCore core;
+    private final long maxPollMs;
+    private final String serverVersion;
+
+    public WorkflowServiceImpl(EngineCore core, long maxPollMs, String serverVersion) {
+        this.core = core;
+        this.maxPollMs = maxPollMs;
+        this.serverVersion = serverVersion;
+    }
+
+    @Override
+    public void getSystemInfo(GetSystemInfoRequest request, StreamObserver<GetSystemInfoResponse> observer) {
+        handle(observer, () -> GetSystemInfoResponse.newBuilder()
+                .setServerVersion(serverVersion)
+                .setCapabilities(GetSystemInfoResponse.Capabilities.newBuilder()
+                        .setSignalAndQueryHeader(true)
+                        .setInternalErrorDifferentiation(true)
+                        .setActivityFailureIncludeHeartbeat(true)
+                        .setEncodedFailureAttributes(true)
+                        .setUpsertMemo(true)
+                        .setSdkMetadata(true))
+                .build());
+    }
+
+    @Override
+    public void describeNamespace(DescribeNamespaceRequest request,
+                                  StreamObserver<DescribeNamespaceResponse> observer) {
+        handle(observer, () -> {
+            Namespaces.Namespace ns = core.namespaces().resolve(request.getNamespace());
+            return DescribeNamespaceResponse.newBuilder()
+                    .setNamespaceInfo(NamespaceInfo.newBuilder()
+                            .setName(ns.name())
+                            .setId(ns.id())
+                            .setState(NamespaceState.NAMESPACE_STATE_REGISTERED))
+                    .setConfig(NamespaceConfig.newBuilder()
+                            .setWorkflowExecutionRetentionTtl(Durations.fromMillis(ns.retentionMs())))
+                    .build();
+        });
+    }
+
+    @Override
+    public void registerNamespace(RegisterNamespaceRequest request,
+                                  StreamObserver<RegisterNamespaceResponse> observer) {
+        handle(observer, () -> {
+            core.namespaces().register(request.getNamespace(),
+                    Durations.toMillis(request.getWorkflowExecutionRetentionPeriod()));
+            return RegisterNamespaceResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void startWorkflowExecution(StartWorkflowExecutionRequest request,
+                                       StreamObserver<StartWorkflowExecutionResponse> observer) {
+        handle(observer, () -> {
+            HistoryEngine.StartResult result = core.history().start(namespaceId(request.getNamespace()), request);
+            return StartWorkflowExecutionResponse.newBuilder()
+                    .setRunId(result.runId())
+                    .setStarted(result.started())
+                    .build();
+        });
+    }
+
+    @Override
+    public void pollWorkflowTaskQueue(PollWorkflowTaskQueueRequest request,
+                                      StreamObserver<PollWorkflowTaskQueueResponse> observer) {
+        handle(observer, () -> core.matching().pollWorkflowTask(namespaceId(request.getNamespace()),
+                request.getTaskQueue().getName(), request.getIdentity(), pollDeadline(),
+                Context.current()::isCancelled));
+    }
+
+    @Override
+    public void respondWorkflowTaskCompleted(RespondWorkflowTaskCompletedRequest request,
+                                             StreamObserver<RespondWorkflowTaskCompletedResponse> observer) {
+        handle(observer, () -> {
+            core.history().completeWorkflowTask(TaskToken.parse(request.getTaskToken()), request);
+            return RespondWorkflowTaskCompletedResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void respondWorkflowTaskFailed(RespondWorkflowTaskFailedRequest request,
+                                          StreamObserver<RespondWorkflowTaskFailedResponse> observer) {
+        handle(observer, () -> {
+            core.history().failWorkflowTask(TaskToken.parse(request.getTaskToken()), request);
+            return RespondWorkflowTaskFailedResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void pollActivityTaskQueue(PollActivityTaskQueueRequest request,
+                                      StreamObserver<PollActivityTaskQueueResponse> observer) {
+        handle(observer, () -> core.matching().pollActivityTask(namespaceId(request.getNamespace()),
+                request.getNamespace(), request.getTaskQueue().getName(), request.getIdentity(), pollDeadline(),
+                Context.current()::isCancelled));
+    }
+
+    @Override
+    public void respondActivityTaskCompleted(RespondActivityTaskCompletedRequest request,
+                                             StreamObserver<RespondActivityTaskCompletedResponse> observer) {
+        handle(observer, () -> {
+            core.history().completeActivity(TaskToken.parse(request.getTaskToken()), request.getResult(),
+                    request.getIdentity());
+            return RespondActivityTaskCompletedResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void respondActivityTaskFailed(RespondActivityTaskFailedRequest request,
+                                          StreamObserver<RespondActivityTaskFailedResponse> observer) {
+        handle(observer, () -> {
+            core.history().failActivity(TaskToken.parse(request.getTaskToken()), request.getFailure(),
+                    request.getLastHeartbeatDetails(), request.getIdentity());
+            return RespondActivityTaskFailedResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void respondActivityTaskCanceled(RespondActivityTaskCanceledRequest request,
+                                            StreamObserver<RespondActivityTaskCanceledResponse> observer) {
+        handle(observer, () -> {
+            core.history().cancelActivity(TaskToken.parse(request.getTaskToken()), request.getDetails(),
+                    request.getIdentity());
+            return RespondActivityTaskCanceledResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void recordActivityTaskHeartbeat(RecordActivityTaskHeartbeatRequest request,
+                                            StreamObserver<RecordActivityTaskHeartbeatResponse> observer) {
+        handle(observer, () -> RecordActivityTaskHeartbeatResponse.newBuilder()
+                .setCancelRequested(core.history().heartbeat(TaskToken.parse(request.getTaskToken()),
+                        request.getDetails()))
+                .build());
+    }
+
+    @Override
+    public void getWorkflowExecutionHistory(GetWorkflowExecutionHistoryRequest request,
+                                            StreamObserver<GetWorkflowExecutionHistoryResponse> observer) {
+        handle(observer, () -> core.history().getHistory(namespaceId(request.getNamespace()), request,
+                pollDeadline()));
+    }
+
+    @Override
+    public void describeWorkflowExecution(DescribeWorkflowExecutionRequest request,
+                                          StreamObserver<DescribeWorkflowExecutionResponse> observer) {
+        handle(observer, () -> core.history().describe(namespaceId(request.getNamespace()),
+                request.getExecution()));
+    }
+
+    @Override
+    public void resetStickyTaskQueue(ResetStickyTaskQueueRequest request,
+                                     StreamObserver<ResetStickyTaskQueueResponse> observer) {
+        // Sticky queues are not routed to yet, so there is nothing to reset.
+        handle(observer, ResetStickyTaskQueueResponse::getDefaultInstance);
+    }
+
+    @Override
+    public void shutdownWorker(ShutdownWorkerRequest request, StreamObserver<ShutdownWorkerResponse> observer) {
+        handle(observer, ShutdownWorkerResponse::getDefaultInstance);
+    }
+
+    private String namespaceId(String name) {
+        if (name.isEmpty()) {
+            throw Errors.invalidArgument("namespace is required");
+        }
+        return core.namespaces().resolve(name).id();
+    }
+
+    private long pollDeadline() {
+        long now = System.currentTimeMillis();
+        long limit = now + maxPollMs;
+        Deadline deadline = Context.current().getDeadline();
+        if (deadline != null) {
+            limit = Math.min(limit, now + deadline.timeRemaining(TimeUnit.MILLISECONDS) - DEADLINE_MARGIN_MS);
+        }
+        return limit;
+    }
+
+    private static <T> void handle(StreamObserver<T> observer, Call<T> call) {
+        T response;
+        try {
+            response = call.run();
+        } catch (StatusRuntimeException e) {
+            observer.onError(e);
+            return;
+        } catch (StoreException e) {
+            LOG.warn("database error", e);
+            observer.onError(Status.UNAVAILABLE.withDescription(e.getMessage()).asRuntimeException());
+            return;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            observer.onError(Status.CANCELLED.withDescription("interrupted").asRuntimeException());
+            return;
+        } catch (RuntimeException e) {
+            LOG.error("request failed", e);
+            observer.onError(Status.INTERNAL.withDescription(e.getMessage()).withCause(e).asRuntimeException());
+            return;
+        }
+        observer.onNext(response);
+        observer.onCompleted();
+    }
+
+    @FunctionalInterface
+    private interface Call<T> {
+        T run() throws InterruptedException;
+    }
+}

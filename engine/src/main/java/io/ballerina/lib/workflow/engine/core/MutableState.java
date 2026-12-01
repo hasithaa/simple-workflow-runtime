@@ -1,0 +1,112 @@
+/*
+ * Copyright (c) 2026, WSO2 LLC. (http://www.wso2.com).
+ *
+ * WSO2 LLC. licenses this file to you under the Apache License,
+ * Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package io.ballerina.lib.workflow.engine.core;
+
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import io.temporal.api.enums.v1.WorkflowExecutionStatus;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
+// Per-run state the history does not carry; stored as JSON on the execution row.
+public final class MutableState {
+    public String namespaceId;
+    public String workflowId;
+    public String runId;
+    public String firstRunId;
+    public String workflowType;
+    public String taskQueue;
+    public int status = WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING_VALUE;
+    public long nextEventId = 1;
+    public long startMs;
+    public long closeMs;
+    public long workflowTaskTimeoutMs;
+    public long runTimeoutMs;
+    public long executionTimeoutMs;
+    // Started event id of the last completed workflow task (previous_started_event_id for the SDK).
+    public long previousStartedEventId;
+    public String stickyQueue;
+    public long stickyScheduleToStartMs;
+    public String buildId;
+    public WorkflowTaskInfo workflowTask;
+    public Map<Long, ActivityInfo> activities = new TreeMap<>();
+    public Map<String, TimerInfo> timers = new TreeMap<>();
+    // Events that arrived while a workflow task was running; serialized HistoryEvents without ids.
+    public List<byte[]> bufferedEvents = new ArrayList<>();
+    public Map<String, byte[]> searchAttributes = new TreeMap<>();
+    public Map<String, byte[]> memo = new TreeMap<>();
+
+    @JsonIgnore
+    public boolean isRunning() {
+        return status == WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING_VALUE;
+    }
+
+    @JsonIgnore
+    public boolean workflowTaskStarted() {
+        return workflowTask != null && workflowTask.startedEventId != 0;
+    }
+
+    public static final class WorkflowTaskInfo {
+        public long scheduledEventId;
+        public long startedEventId;
+        public int attempt = 1;
+        public String taskQueue;
+        public boolean sticky;
+        public long scheduledMs;
+        public long startedMs;
+        public String requestId;
+    }
+
+    public static final class ActivityInfo {
+        public long scheduledEventId;
+        public String activityId;
+        public String activityType;
+        public String taskQueue;
+        public int attempt = 1;
+        public long firstScheduledMs;
+        public long scheduledMs;
+        public long startedMs;
+        public String startedIdentity;
+        public String requestId;
+        public boolean cancelRequested;
+        public long cancelRequestedEventId;
+        public long lastHeartbeatMs;
+        public byte[] heartbeatDetails;
+        public byte[] lastFailure;
+        public long scheduleToCloseMs;
+        public long scheduleToStartMs;
+        public long startToCloseMs;
+        public long heartbeatTimeoutMs;
+        public long initialIntervalMs;
+        public double backoffCoefficient;
+        public long maximumIntervalMs;
+        public int maximumAttempts;
+        public List<String> nonRetryableErrorTypes = new ArrayList<>();
+        // Serialized ActivityTaskScheduledEventAttributes, used to build poll responses.
+        public byte[] scheduledAttributes;
+    }
+
+    public static final class TimerInfo {
+        public String timerId;
+        public long startedEventId;
+        public long fireMs;
+    }
+}
