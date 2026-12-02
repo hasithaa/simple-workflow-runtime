@@ -17,6 +17,7 @@
 import ballerina/io;
 import ballerina/lang.runtime;
 import ballerina/workflow;
+import ballerina/workflow.management;
 import ballerina/workflow.runtime as _;
 
 // "start" runs as build v1 and leaves an order waiting for payment; "finish" runs as build v2 on the same
@@ -55,8 +56,15 @@ function rolloutFlow(workflow:Context ctx, string orderId, record {|future<Payme
 public function main() returns error? {
     if phase == "start" {
         _ = check workflow:runWithId(rolloutFlow, ORDER_ID, ORDER_ID);
-        // Let the run reach its wait, so its history (and its pin to v1) is recorded.
-        runtime:sleep(3);
+        // Wait until the activity completed and the run waits for payment: a history without the activity would
+        // replay on any v2, and an activity still running would stay with this v1 worker after it stops.
+        foreach int i in 0 ..< 100 {
+            management:WorkflowExecutionInfo info = check management:getWorkflowInfo(ORDER_ID);
+            if info.activityInvocations.some(a => a.status == "COMPLETED") {
+                break;
+            }
+            runtime:sleep(0.2);
+        }
         io:println("ROLLOUT START OK: ", ORDER_ID, " waits for payment on v1");
         return;
     }

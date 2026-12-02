@@ -352,20 +352,36 @@ public final class Versioning implements AutoCloseable {
         return moved;
     }
 
+    // A lease taken before the current version last changed belongs to an engine of an older version (alive or not),
+    // so an engine of the new current version takes it over at once instead of waiting for it to expire.
     private boolean acquireUpgradeLease(Version v) {
         return db.inTx(tx -> {
             String now = tx.dialect().nowMillis();
             try (PreparedStatement ps = tx.connection().prepareStatement(
                     "UPDATE wf_deployments SET upgrade_owner = ?, upgrade_lease_ms = " + now + " + ?"
                             + " WHERE namespace_id = ? AND deployment = ? AND (upgrade_owner IS NULL"
-                            + " OR upgrade_owner = ? OR upgrade_lease_ms <= " + now + ")")) {
+                            + " OR upgrade_owner = ? OR upgrade_lease_ms <= " + now
+                            + " OR changed_ms > upgrade_lease_ms - ?)")) {
                 ps.setString(1, engineId);
                 ps.setLong(2, UPGRADE_LEASE_MS);
                 ps.setString(3, v.namespaceId());
                 ps.setString(4, v.deployment());
                 ps.setString(5, engineId);
+                ps.setLong(6, UPGRADE_LEASE_MS);
                 return ps.executeUpdate() == 1;
             }
+        });
+    }
+
+    // A stopping engine hands its upgrade leases back, so the next engine need not wait for them to expire.
+    private void releaseUpgradeLeases() {
+        db.inTx(tx -> {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "UPDATE wf_deployments SET upgrade_owner = NULL, upgrade_lease_ms = NULL WHERE upgrade_owner = ?")) {
+                ps.setString(1, engineId);
+                ps.executeUpdate();
+            }
+            return null;
         });
     }
 
@@ -504,5 +520,10 @@ public final class Versioning implements AutoCloseable {
     public void close() {
         running = false;
         upgrader.interrupt();
+        try {
+            releaseUpgradeLeases();
+        } catch (RuntimeException e) {
+            LOG.debug("upgrade leases not released; they expire", e);
+        }
     }
 }
