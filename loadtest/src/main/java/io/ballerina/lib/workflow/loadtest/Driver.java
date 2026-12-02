@@ -38,6 +38,7 @@ import io.temporal.worker.WorkerFactory;
 import io.temporal.worker.WorkerOptions;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -141,6 +142,9 @@ final class Driver {
         long begin = System.currentTimeMillis();
         try (Ledger ledger = new Ledger(ledgerPath());
              ExecutorService runners = Executors.newVirtualThreadPerTaskExecutor()) {
+            Thread reporter = Plan.millis(plan.reportEvery) > 0
+                    ? Thread.ofPlatform().daemon().name("lt-report").start(() -> report(begin, done))
+                    : null;
             List<Future<?>> chaos = new ArrayList<>();
             for (Plan.Chaos c : plan.chaos) {
                 chaos.add(runners.submit(() -> crash(c, begin)));
@@ -159,6 +163,9 @@ final class Driver {
             }
             for (Future<?> f : chaos) {
                 f.get();
+            }
+            if (reporter != null) {
+                reporter.interrupt();
             }
         } finally {
             for (Pod pod : pods) {
@@ -344,6 +351,52 @@ final class Driver {
     // timeout, leased timers after their lease. Runs alive in that period may see shifted timing.
     private static final long CRASH_RECOVERY_MS = 15_000;
 
+    // One line per interval: what a leak or unbounded growth would show over hours.
+    private void report(long begin, List<Ledger.Instance> done) {
+        long every = Plan.millis(plan.reportEvery);
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                Thread.sleep(every);
+            } catch (InterruptedException e) {
+                return;
+            }
+            System.gc();
+            Runtime rt = Runtime.getRuntime();
+            long heapMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
+            String rows;
+            try (Connection conn = plan.database.type.equals("sqlite")
+                    ? DriverManager.getConnection("jdbc:sqlite:" + sqlitePath())
+                    : DriverManager.getConnection(plan.database.url, plan.database.user, plan.database.password);
+                 Statement st = conn.createStatement()) {
+                StringBuilder b = new StringBuilder();
+                for (String t : new String[]{"wf_executions", "wf_history", "wf_tasks", "wf_timers"}) {
+                    try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM " + t)) {
+                        rs.next();
+                        b.append(t.substring(3)).append('=').append(rs.getLong(1)).append(' ');
+                    }
+                }
+                rows = b.toString().trim();
+            } catch (SQLException e) {
+                rows = "rows unavailable: " + e.getMessage();
+            }
+            System.out.printf("report t=%ds done=%d heap=%dMB threads=%d %s%n",
+                    (System.currentTimeMillis() - begin) / 1000, done.size(), heapMb, Thread.activeCount(), rows);
+        }
+    }
+
+    // Runs a chaos command (a database restart, say) and waits for it; the engines are left to cope.
+    private static void outage(Plan.Chaos c) {
+        try {
+            Process p = new ProcessBuilder("sh", "-c", c.command).redirectErrorStream(true).start();
+            String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            System.out.println("chaos command finished (exit " + p.waitFor() + "): " + c.command + " " + out.trim());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private boolean overlapsCrash(Ledger.Instance in) {
         long end = in.closedAtMs > 0 ? in.closedAtMs : Long.MAX_VALUE;
         for (Plan.Chaos c : plan.chaos) {
@@ -358,6 +411,10 @@ final class Driver {
 
     private void crash(Plan.Chaos c, long begin) {
         sleepUntil(begin + Plan.millis(c.at));
+        if (c.command != null) {
+            outage(c);
+            return;
+        }
         Pod victim;
         synchronized (pods) {
             victim = pods.get(c.engine);

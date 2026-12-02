@@ -46,6 +46,8 @@ public final class Plan {
     public List<Chaos> chaos = new ArrayList<>();
     public String ledger = "build/ledger.jsonl";
     public String drainTimeout = "120s";
+    // For soak runs: print heap, threads and database rows at this interval ("0s" = off).
+    public String reportEvery = "0s";
 
     public static final class Database {
         // sqlite, postgres, mysql, oracle or mssql
@@ -110,10 +112,13 @@ public final class Plan {
     }
 
     // Kills engine `engine` (never 0, which carries the driver's client) at `at`, restarting it after `downFor`.
+    // An engine crash at `at`, back after `downFor`; or, with `command`, that command run at `at` (a database
+    // restart, a network cut) with `downFor` as how long runs around it count as disturbed.
     public static final class Chaos {
         public String at = "5s";
         public int engine = 1;
         public String downFor = "3s";
+        public String command;
     }
 
     public static Plan load(Path file) throws IOException {

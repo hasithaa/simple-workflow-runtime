@@ -97,6 +97,8 @@ test {
     useJUnitPlatform()
     // Postgres tests run when SWR_PG_URL is set, for example jdbc:postgresql://localhost:25432/swr.
     environment 'SWR_PG_URL', System.getenv('SWR_PG_URL') ?: ''
+    // The mixed-version test runs when SWR_OLD_ENGINE names an older engine server on the same Postgres database.
+    environment 'SWR_OLD_ENGINE', System.getenv('SWR_OLD_ENGINE') ?: ''
     environment 'SWR_PG_USER', System.getenv('SWR_PG_USER') ?: 'swr'
     environment 'SWR_PG_PASSWORD', System.getenv('SWR_PG_PASSWORD') ?: 'swr-test'
     // MySQL, Oracle and SQL Server tests run when SWR_MYSQL_URL, SWR_ORACLE_URL or SWR_MSSQL_URL is set (README

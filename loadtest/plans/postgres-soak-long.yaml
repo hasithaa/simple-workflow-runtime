@@ -1,0 +1,48 @@
+# Two hours on Postgres for leaks and growth: steady arrivals with faults, an engine crash every 30 minutes, and a
+# report line every 5 minutes (heap, threads, rows). Every run must still verify clean at the end.
+seed: 31
+database:
+  type: postgres
+  url: jdbc:postgresql://localhost:25432/swr
+  user: swr
+  password: swr-test
+engines: 2
+workers:
+  workflowPollers: 8
+  activityPollers: 8
+duration: 2h
+arrival:
+  pattern: poisson
+  rate: 5
+mix:
+  single: 3
+  humanTask: 2
+  events: 3
+faults:
+  reorder: 0.3
+  duplicate: 0.2
+  late: 0.1
+  partial: 0.1
+  wrongCorrelation: 0.1
+  transientFailure: 0.2
+  permanentFailure: 0.05
+templates:
+  humanTask:
+    deadline: 6s
+    reminderEvery: 2s
+  events:
+    window: 3s
+    deadline: 8s
+chaos:
+  - at: 30m
+    engine: 1
+    downFor: 5s
+  - at: 60m
+    engine: 0
+    downFor: 5s
+  - at: 90m
+    engine: 1
+    downFor: 5s
+reportEvery: 5m
+ledger: build/soak-long-ledger.jsonl
+drainTimeout: 300s

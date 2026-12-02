@@ -1,0 +1,38 @@
+# Two engines on MySQL; the database restarts mid-run. Every run must still verify clean.
+seed: 11
+database:
+  type: mysql
+  url: jdbc:mysql://localhost:23306/swr
+  user: swr
+  password: swr-test
+engines: 2
+duration: 30s
+arrival:
+  pattern: ramp
+  fromRate: 2
+  rate: 12
+mix:
+  single: 2
+  humanTask: 1
+  events: 2
+faults:
+  reorder: 0.4
+  duplicate: 0.3
+  late: 0.15
+  partial: 0.15
+  wrongCorrelation: 0.15
+  transientFailure: 0.3
+  permanentFailure: 0.1
+templates:
+  humanTask:
+    deadline: 6s
+    reminderEvery: 2s
+  events:
+    window: 3s
+    deadline: 8s
+chaos:
+  - at: 10s
+    command: "$HOME/.rd/bin/docker restart swr-mysql"
+    downFor: 15s
+ledger: build/mysql-outage-ledger.jsonl
+drainTimeout: 180s
