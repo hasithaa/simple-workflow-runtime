@@ -96,7 +96,7 @@ public final class Engine implements AutoCloseable {
                 listener = new PgListener(db, started::onPublished, engineId);
                 listener.start();
             }
-            core.namespaces().register(config.namespace, config.retentionMs);
+            core.namespaces().register(config.namespace, config.retentionMs, config.owner);
             rpcExecutor = Executors.newVirtualThreadPerTaskExecutor();
             HealthStatusManager health = new HealthStatusManager();
             health.setStatus(HEALTH_SERVICE, io.grpc.health.v1.HealthCheckResponse.ServingStatus.SERVING);
@@ -260,6 +260,7 @@ public final class Engine implements AutoCloseable {
         private String sqlitePath;
         private String engineId;
         private String namespace = "default";
+        private String owner;
         private long retentionMs = TimeUnit.DAYS.toMillis(30);
         private long maxPollMs = 60_000;
         private boolean manageSchema = true;
@@ -292,6 +293,12 @@ public final class Engine implements AutoCloseable {
 
         public Builder namespace(String namespace) {
             this.namespace = namespace;
+            return this;
+        }
+
+        // The integration this engine serves; the namespace is refused if another integration already owns it.
+        public Builder owner(String owner) {
+            this.owner = owner;
             return this;
         }
 

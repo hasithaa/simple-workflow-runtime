@@ -31,9 +31,8 @@ class SqliteEngineTest extends EngineScenarios {
     Path dir;
 
     @Override
-    protected Engine newEngine(String engineId, long retentionMs) {
-        return Engine.builder().sqlite(dir.resolve("workflow.db").toString()).engineId(engineId)
-                .retention(retentionMs).build();
+    protected Engine.Builder builder(String engineId) {
+        return Engine.builder().sqlite(dir.resolve("workflow.db").toString()).engineId(engineId);
     }
 
     @Test

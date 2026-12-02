@@ -46,12 +46,10 @@ class PostgresEngineTest extends EngineScenarios {
     }
 
     @Override
-    protected Engine newEngine(String engineId, long retentionMs) {
+    protected Engine.Builder builder(String engineId) {
         return Engine.builder()
                 .postgres(URL, System.getenv("SWR_PG_USER"), System.getenv("SWR_PG_PASSWORD"))
-                .engineId(engineId)
-                .retention(retentionMs)
-                .build();
+                .engineId(engineId);
     }
 
     static Engine postgresEngine(String engineId) {

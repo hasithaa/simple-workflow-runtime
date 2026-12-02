@@ -18,6 +18,7 @@
 
 package io.ballerina.lib.workflow.engine;
 
+import io.ballerina.lib.workflow.engine.core.Namespaces;
 import io.temporal.api.common.v1.WorkflowExecution;
 import io.temporal.api.enums.v1.EventType;
 import io.temporal.api.enums.v1.WorkflowExecutionStatus;
@@ -68,7 +69,12 @@ abstract class EngineScenarios {
     protected SdkHarness sdk;
     protected String taskQueue;
 
-    protected abstract Engine newEngine(String engineId, long retentionMs);
+    // An engine builder on this test's database.
+    protected abstract Engine.Builder builder(String engineId);
+
+    protected Engine newEngine(String engineId, long retentionMs) {
+        return builder(engineId).retention(retentionMs).build();
+    }
 
     protected Engine newEngine(String engineId) {
         return newEngine(engineId, java.util.concurrent.TimeUnit.DAYS.toMillis(30));
@@ -491,6 +497,25 @@ abstract class EngineScenarios {
         InteractionWorkflows.Approval again = sdk.client.newWorkflowStub(InteractionWorkflows.Approval.class, open);
         again.approve("done");
         assertEquals(List.of("ann", "done"), sdk.client.newUntypedWorkflowStub(open).getResult(List.class));
+    }
+
+    @Test
+    void refusesNamespaceOfAnotherIntegration() {
+        sdk.close();
+        sdk = null;
+        engine.close();
+        String ns = "owned-" + UUID.randomUUID();
+        long day = java.util.concurrent.TimeUnit.DAYS.toMillis(1);
+        builder("engine-a").namespace(ns).owner("smoke/orders").retention(day).build().start().close();
+
+        Engine billing = builder("engine-b").namespace(ns).owner("smoke/billing").retention(2 * day).build();
+        Namespaces.NamespaceOwnedException refused = org.junit.jupiter.api.Assertions.assertThrows(
+                Namespaces.NamespaceOwnedException.class, billing::start);
+        assertTrue(refused.getMessage().contains("smoke/orders"), refused.getMessage());
+
+        // Another version of the same integration shares it, and the refused engine changed nothing.
+        engine = builder("engine-c").namespace(ns).owner("smoke/orders").retention(day).build().start();
+        assertEquals(day, engine.namespace(ns).retentionMs());
     }
 
     protected io.temporal.api.workflow.v1.WorkflowExecutionInfo describeRun(String workflowId, String runId) {

@@ -47,6 +47,10 @@ Throughput numbers and how to measure them: [docs/design.md](docs/design.md#9-th
   ([ballerina/README.md](ballerina/README.md)); the module's own integration suite passes against the engine
   (193 of 193), and a rolling update through the module moves compatible runs and keeps conflicting ones
 - the engine as a standalone server on a TCP port (`EngineServer`), for Temporal tools and test suites
+- integration isolation: each namespace records the integration that owns it, and another integration is refused
+  at start (versions of the same integration share it). In `EMBEDDED` mode each integration gets its own namespace
+  by default, so integrations can share one database without taking each other's work
+  (`ballerina-tests/run-shared-schema.sh`)
 - data retention: every engine sweeps once a minute and deletes all rows of runs closed longer ago than the
   namespace's retention (default 30 days, `0` keeps them forever; `Engine.Builder.retention`, the `retentionDays`
   embedded setting, `--retention-days`). Running workflows are never touched; a changed retention applies to runs

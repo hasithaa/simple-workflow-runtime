@@ -29,6 +29,13 @@ CREATE TABLE IF NOT EXISTS wf_namespaces (
     created_ms   BIGINT NOT NULL
 );
 
+-- The integration that owns each namespace; another integration is refused, versions of the same one share it.
+CREATE TABLE IF NOT EXISTS wf_namespace_owners (
+    namespace_id TEXT PRIMARY KEY,
+    owner        TEXT NOT NULL,
+    claimed_ms   BIGINT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS wf_executions (
     namespace_id  TEXT NOT NULL,
     run_id        TEXT NOT NULL,

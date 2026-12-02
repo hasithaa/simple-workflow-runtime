@@ -376,3 +376,15 @@ attributes, upgrade failures, history, the current-run pointer when it still nam
 row, re-checking that it is still closed. A sweep, not a timer per run, so a retention change also applies to runs that
 already closed; the configured retention is written on every engine start. Several engines may sweep at once: a run
 deleted by one is gone for the others. Archival before deletion is on the roadmap.
+
+## 20. Integration isolation
+
+One database may hold several integrations, each in its own namespace; every row is keyed by namespace. Sharing a
+namespace between different integrations is unsafe: a worker takes the other integration's workflow and activity
+tasks and fails them ("not registered"), business ids collide, and listings mix (measured with
+`ballerina-tests/run-shared-schema.sh`). So `wf_namespace_owners` records the integration that first claimed a
+namespace (`Engine.Builder.owner`; the module passes the root package `org/name`), and `Namespaces.register` refuses
+another owner before it changes anything. Versions of the same integration have the same owner, so rollouts still share.
+In `EMBEDDED` mode the module maps the default namespace to `<org>.<package>`, so isolation needs no setting. An engine
+with no owner (the standalone server, plain Java use) is not checked. A renamed integration takes over its namespace by
+deleting its row.
