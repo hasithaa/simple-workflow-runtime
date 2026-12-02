@@ -24,6 +24,7 @@ import io.ballerina.lib.workflow.engine.frontend.WorkflowServiceImpl;
 import io.ballerina.lib.workflow.engine.store.Database;
 import io.ballerina.lib.workflow.engine.store.Dialect;
 import io.ballerina.lib.workflow.engine.store.PgListener;
+import io.ballerina.lib.workflow.engine.store.PollingListener;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.inprocess.InProcessChannelBuilder;
@@ -60,7 +61,7 @@ public final class Engine implements AutoCloseable {
     private Server networkServer;
     private ExecutorService rpcExecutor;
     private ScheduledExecutorService housekeeping;
-    private PgListener listener;
+    private AutoCloseable listener;
 
     private Engine(Builder config) {
         this.config = config;
@@ -79,8 +80,12 @@ public final class Engine implements AutoCloseable {
         if (server != null) {
             return this;
         }
-        db = config.sqlitePath != null ? Database.sqlite(config.sqlitePath)
-                : Database.postgres(config.jdbcUrl, config.user, config.password, config.poolSize);
+        db = config.sqlitePath != null ? Database.sqlite(config.sqlitePath) : switch (config.server) {
+            case MYSQL -> Database.mysql(config.jdbcUrl, config.user, config.password, config.poolSize);
+            case ORACLE -> Database.oracle(config.jdbcUrl, config.user, config.password, config.poolSize);
+            case MSSQL -> Database.mssql(config.jdbcUrl, config.user, config.password, config.poolSize);
+            default -> Database.postgres(config.jdbcUrl, config.user, config.password, config.poolSize);
+        };
         try {
             if (config.manageSchema) {
                 db.applySchema();
@@ -93,8 +98,13 @@ public final class Engine implements AutoCloseable {
             EngineCore started = core;
             db.setPublishListener(started::onPublished);
             if (db.dialect() == Dialect.POSTGRES) {
-                listener = new PgListener(db, started::onPublished, engineId);
-                listener.start();
+                PgListener pg = new PgListener(db, started::onPublished, engineId);
+                listener = pg;
+                pg.start();
+            } else if (db.dialect().clustered()) {
+                PollingListener polling = new PollingListener(db, started::onPublished, engineId);
+                listener = polling;
+                polling.start();
             }
             core.namespaces().register(config.namespace, config.retentionMs, config.owner);
             rpcExecutor = Executors.newVirtualThreadPerTaskExecutor();
@@ -178,7 +188,11 @@ public final class Engine implements AutoCloseable {
         }
         rpcExecutor = null;
         if (listener != null) {
-            listener.close();
+            try {
+                listener.close();
+            } catch (Exception e) {
+                // Closing a listener only stops its thread.
+            }
             listener = null;
         }
         if (core != null) {
@@ -258,6 +272,7 @@ public final class Engine implements AutoCloseable {
         private String password;
         private int poolSize = 16;
         private String sqlitePath;
+        private Dialect server = Dialect.POSTGRES;
         private String engineId;
         private String namespace = "default";
         private String owner;
@@ -268,6 +283,27 @@ public final class Engine implements AutoCloseable {
         private int port = -1;
 
         public Builder postgres(String jdbcUrl, String user, String password) {
+            return server(Dialect.POSTGRES, jdbcUrl, user, password);
+        }
+
+        // MySQL 8.0 or later (SKIP LOCKED); the integration brings the JDBC driver.
+        public Builder mysql(String jdbcUrl, String user, String password) {
+            return server(Dialect.MYSQL, jdbcUrl, user, password);
+        }
+
+        // Oracle 19c or later; the integration brings the JDBC driver.
+        public Builder oracle(String jdbcUrl, String user, String password) {
+            return server(Dialect.ORACLE, jdbcUrl, user, password);
+        }
+
+        // SQL Server 2019 or later (Azure SQL Edge for tests), with read committed snapshot on; the integration
+        // brings the JDBC driver.
+        public Builder mssql(String jdbcUrl, String user, String password) {
+            return server(Dialect.MSSQL, jdbcUrl, user, password);
+        }
+
+        private Builder server(Dialect dialect, String jdbcUrl, String user, String password) {
+            this.server = dialect;
             this.jdbcUrl = Objects.requireNonNull(jdbcUrl);
             this.user = user;
             this.password = password;
@@ -331,7 +367,7 @@ public final class Engine implements AutoCloseable {
 
         public Engine build() {
             if (jdbcUrl == null && sqlitePath == null) {
-                throw new IllegalStateException("configure postgres(...) or sqlite(...)");
+                throw new IllegalStateException("configure postgres(...), mysql(...), oracle(...), mssql(...) or sqlite(...)");
             }
             return new Engine(this);
         }

@@ -55,9 +55,14 @@ public final class Main {
     }
 
     static Verifier.Report verify(Plan plan, Driver driver, List<Ledger.Instance> ledger) {
-        try (Database db = plan.database.type.equals("postgres")
-                ? Database.postgres(plan.database.url, plan.database.user, plan.database.password, 4)
-                : Database.sqlite(driver.sqlitePath().toString())) {
+        Plan.Database d = plan.database;
+        try (Database db = switch (d.type) {
+            case "postgres" -> Database.postgres(d.url, d.user, d.password, 4);
+            case "mysql" -> Database.mysql(d.url, d.user, d.password, 4);
+            case "oracle" -> Database.oracle(d.url, d.user, d.password, 4);
+            case "mssql" -> Database.mssql(d.url, d.user, d.password, 4);
+            default -> Database.sqlite(driver.sqlitePath().toString());
+        }) {
             return new Verifier(db).verify(ledger);
         }
     }

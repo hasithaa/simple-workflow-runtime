@@ -90,9 +90,11 @@ final class RetentionSweeper implements AutoCloseable {
     }
 
     private List<String[]> expired(Tx tx) throws SQLException {
-        String sql = "SELECT e.namespace_id, e.run_id FROM wf_executions e JOIN wf_namespaces n ON n.id = e.namespace_id"
+        String sql = "SELECT e.namespace_id, e.run_id FROM wf_executions e"
+                + " JOIN wf_namespaces n ON n.id = e.namespace_id"
                 + " WHERE n.retention_ms > 0 AND e.close_ms IS NOT NULL AND e.status != ?"
-                + " AND e.close_ms < " + tx.dialect().nowMillis() + " - n.retention_ms ORDER BY e.close_ms LIMIT ?";
+                + " AND e.close_ms < " + tx.dialect().nowMillis() + " - n.retention_ms ORDER BY e.close_ms"
+                + tx.dialect().limit();
         List<String[]> runs = new ArrayList<>();
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setInt(1, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING_VALUE);

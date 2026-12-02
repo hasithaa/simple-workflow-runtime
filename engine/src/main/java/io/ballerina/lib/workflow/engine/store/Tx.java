@@ -19,6 +19,9 @@
 package io.ballerina.lib.workflow.engine.store;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -42,6 +45,66 @@ public final class Tx {
 
     public Dialect dialect() {
         return dialect;
+    }
+
+    // Runs a plain INSERT that is skipped when the row exists; returns the rows inserted (0 or 1).
+    public int insertIgnore(String insertSql, Binder binder) throws SQLException {
+        String sql = dialect.hasInsertIgnore() ? insertSql + " ON CONFLICT DO NOTHING" : insertSql;
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            binder.bind(ps);
+            return ps.executeUpdate();
+        } catch (SQLException e) {
+            if (!dialect.hasInsertIgnore() && dialect.isUniqueViolation(e)) {
+                return 0;
+            }
+            throw e;
+        }
+    }
+
+    // Runs a plain INSERT and returns the generated id of its "id" column.
+    public long insertReturningId(String insertSql, Binder binder) throws SQLException {
+        if (dialect.hasReturning()) {
+            try (PreparedStatement ps = connection.prepareStatement(insertSql + " RETURNING id")) {
+                binder.bind(ps);
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    return rs.getLong(1);
+                }
+            }
+        }
+        // Oracle returns a ROWID unless the column is named; SQL Server's driver takes only the flag.
+        try (PreparedStatement ps = dialect == Dialect.ORACLE
+                ? connection.prepareStatement(insertSql, new String[]{"id"})
+                : connection.prepareStatement(insertSql, java.sql.Statement.RETURN_GENERATED_KEYS)) {
+            binder.bind(ps);
+            ps.executeUpdate();
+            try (ResultSet rs = ps.getGeneratedKeys()) {
+                rs.next();
+                return rs.getLong(1);
+            }
+        }
+    }
+
+    // A locking select's row limit: the dialect's limit where the database allows it with a lock, else nothing
+    // (then limitLocked caps the rows fetched and locked).
+    public String lockedLimit() {
+        return dialect.limitsLockedSelect() ? dialect.limit() : "";
+    }
+
+    // Binds what lockedLimit() wrote; returns the next parameter index.
+    public int limitLocked(PreparedStatement ps, int index, int limit) throws SQLException {
+        if (dialect.limitsLockedSelect()) {
+            ps.setInt(index, limit);
+            return index + 1;
+        }
+        ps.setMaxRows(limit);
+        ps.setFetchSize(limit);
+        return index;
+    }
+
+    @FunctionalInterface
+    public interface Binder {
+        void bind(PreparedStatement ps) throws SQLException;
     }
 
     public void afterCommit(Runnable action) {

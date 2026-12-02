@@ -30,7 +30,6 @@ class PostgresVersioningTest extends VersioningScenarios {
 
     @Override
     protected Engine.Builder engineBuilder() {
-        return Engine.builder().postgres(PostgresEngineTest.URL, System.getenv("SWR_PG_USER"),
-                System.getenv("SWR_PG_PASSWORD"));
+        return Engine.builder().postgres(PostgresEngineTest.URL, PostgresEngineTest.USER, PostgresEngineTest.PASSWORD);
     }
 }

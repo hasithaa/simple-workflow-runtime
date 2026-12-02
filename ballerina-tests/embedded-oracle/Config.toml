@@ -1,0 +1,8 @@
+[ballerina.workflow]
+mode = "EMBEDDED"
+
+[ballerina.workflow.embedded]
+database = "oracle"
+url = "jdbc:oracle:thin:@localhost:21521/FREEPDB1"
+user = "swr"
+password = "swr-test"

@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 // Runs the engine as a standalone server, for tools and for running Temporal-based test suites against it:
 //   engine-server --port 7233 --sqlite workflow.db
 //   engine-server --port 7233 --postgres jdbc:postgresql://localhost:5432/wf --user u --password p
+//   (or --mysql jdbc:mysql://... / --oracle jdbc:oracle:thin:@...; the server distribution carries both drivers)
 public final class EngineServer {
     private EngineServer() {
     }
@@ -32,6 +33,9 @@ public final class EngineServer {
         Engine.Builder builder = Engine.builder();
         int port = 7233;
         String postgres = null;
+        String mysql = null;
+        String oracle = null;
+        String mssql = null;
         String user = null;
         String password = null;
         String sqlite = "workflow.db";
@@ -40,6 +44,9 @@ public final class EngineServer {
                 case "--port" -> port = Integer.parseInt(args[i + 1]);
                 case "--sqlite" -> sqlite = args[i + 1];
                 case "--postgres" -> postgres = args[i + 1];
+                case "--mysql" -> mysql = args[i + 1];
+                case "--oracle" -> oracle = args[i + 1];
+                case "--mssql" -> mssql = args[i + 1];
                 case "--user" -> user = args[i + 1];
                 case "--password" -> password = args[i + 1];
                 case "--namespace" -> builder.namespace(args[i + 1]);
@@ -49,6 +56,12 @@ public final class EngineServer {
         }
         if (postgres != null) {
             builder.postgres(postgres, user, password);
+        } else if (mysql != null) {
+            builder.mysql(mysql, user, password);
+        } else if (oracle != null) {
+            builder.oracle(oracle, user, password);
+        } else if (mssql != null) {
+            builder.mssql(mssql, user, password);
         } else {
             builder.sqlite(sqlite);
         }

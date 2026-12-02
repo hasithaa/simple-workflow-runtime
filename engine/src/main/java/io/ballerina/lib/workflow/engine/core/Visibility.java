@@ -166,12 +166,18 @@ public final class Visibility {
                     params.add(cursor.startMs());
                     params.add(cursor.runId());
                 }
-                sql.append(" ORDER BY e.start_ms DESC, e.run_id DESC LIMIT ?");
+                sql.append(" ORDER BY e.start_ms DESC, e.run_id DESC").append(tx.dialect().limit());
                 params.add(size + 1);
             } else {
-                sql.append(" ORDER BY ").append(q.orderBy()).append(" LIMIT ? OFFSET ?");
-                params.add(size + 1);
-                params.add(cursor != null && !cursor.keyset() ? cursor.offset() : 0);
+                sql.append(" ORDER BY ").append(q.orderBy()).append(tx.dialect().limitOffset());
+                long offset = cursor != null && !cursor.keyset() ? cursor.offset() : 0;
+                if (tx.dialect().offsetFirst()) {
+                    params.add(offset);
+                    params.add(size + 1);
+                } else {
+                    params.add(size + 1);
+                    params.add(offset);
+                }
             }
             List<WorkflowExecutionInfo> out = new ArrayList<>();
             long lastStart = 0;

@@ -37,6 +37,7 @@ final class SdkHarness implements AutoCloseable {
     final WorkflowClient client;
     private final ManagedChannel channel;
     private WorkerFactory factory;
+    private boolean cache = true;
 
     SdkHarness(Engine engine) {
         this.engine = engine;
@@ -53,8 +54,15 @@ final class SdkHarness implements AutoCloseable {
         return worker(taskQueue, WorkerOptions.getDefaultInstance(), register);
     }
 
+    // Workers without a workflow cache: every workflow task replays the workflow's whole history.
+    SdkHarness withoutCache() {
+        cache = false;
+        return this;
+    }
+
     SdkHarness worker(String taskQueue, WorkerOptions options, Consumer<Worker> register) {
-        factory = WorkerFactory.newInstance(client);
+        factory = cache ? WorkerFactory.newInstance(client) : WorkerFactory.newInstance(client,
+                io.temporal.worker.WorkerFactoryOptions.newBuilder().setWorkflowCacheSize(0).build());
         register.accept(factory.newWorker(taskQueue, options));
         factory.start();
         return this;

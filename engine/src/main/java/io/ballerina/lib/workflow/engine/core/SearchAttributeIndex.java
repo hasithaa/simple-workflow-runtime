@@ -65,16 +65,13 @@ public final class SearchAttributeIndex {
             }
         }
         db.inTx(tx -> {
-            String sql = "INSERT INTO wf_search_attribute_defs (namespace_id, name, type) VALUES (?, ?, ?)"
-                    + " ON CONFLICT DO NOTHING";
-            try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
-                for (Map.Entry<String, IndexedValueType> e : attributes.entrySet()) {
-                    ps.setString(1, namespaceId);
-                    ps.setString(2, e.getKey());
-                    ps.setInt(3, e.getValue().getNumber());
-                    ps.addBatch();
-                }
-                ps.executeBatch();
+            for (Map.Entry<String, IndexedValueType> e : attributes.entrySet()) {
+                tx.insertIgnore("INSERT INTO wf_search_attribute_defs (namespace_id, name, type) VALUES (?, ?, ?)",
+                        ps -> {
+                            ps.setString(1, namespaceId);
+                            ps.setString(2, e.getKey());
+                            ps.setInt(3, e.getValue().getNumber());
+                        });
             }
             return null;
         });

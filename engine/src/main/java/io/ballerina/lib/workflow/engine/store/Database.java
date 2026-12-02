@@ -57,15 +57,59 @@ public final class Database implements AutoCloseable {
     }
 
     public static Database postgres(String jdbcUrl, String user, String password, int poolSize) {
+        return server(Dialect.POSTGRES, jdbcUrl, user, password, poolSize);
+    }
+
+    public static Database mysql(String jdbcUrl, String user, String password, int poolSize) {
+        return server(Dialect.MYSQL, jdbcUrl, user, password, poolSize);
+    }
+
+    public static Database oracle(String jdbcUrl, String user, String password, int poolSize) {
+        return server(Dialect.ORACLE, jdbcUrl, user, password, poolSize);
+    }
+
+    public static Database mssql(String jdbcUrl, String user, String password, int poolSize) {
+        return server(Dialect.MSSQL, jdbcUrl, user, password, poolSize);
+    }
+
+    // A database server several engines share. Read committed everywhere: MySQL's default repeatable read would
+    // serve stale snapshots within a transaction and take gap locks that deadlock task claims. On SQL Server, read
+    // committed snapshot should be on, so plain reads do not wait for writers.
+    private static Database server(Dialect dialect, String jdbcUrl, String user, String password, int poolSize) {
+        requireDriver(dialect);
         HikariConfig config = new HikariConfig();
         config.setJdbcUrl(jdbcUrl);
         config.setUsername(user);
         config.setPassword(password);
         config.setMaximumPoolSize(poolSize);
         config.setAutoCommit(true);
-        config.setPoolName("wf-engine-pg");
+        config.setPoolName("wf-engine-" + dialect.name().toLowerCase(java.util.Locale.ROOT));
         config.setTransactionIsolation("TRANSACTION_READ_COMMITTED");
-        return new Database(new HikariDataSource(config), Dialect.POSTGRES);
+        return new Database(new HikariDataSource(config), dialect);
+    }
+
+    // The engine carries no driver for the server databases: the integration brings the one it uses.
+    private static void requireDriver(Dialect dialect) {
+        String[] driver = switch (dialect) {
+            case POSTGRES -> new String[]{"org.postgresql.Driver", "Postgres", "ballerinax/postgresql.driver",
+                    "org.postgresql:postgresql"};
+            case MYSQL -> new String[]{"com.mysql.cj.jdbc.Driver", "MySQL", "ballerinax/mysql.driver",
+                    "com.mysql:mysql-connector-j"};
+            case ORACLE -> new String[]{"oracle.jdbc.OracleDriver", "Oracle", "ballerinax/oracledb.driver",
+                    "com.oracle.database.jdbc:ojdbc11"};
+            case MSSQL -> new String[]{"com.microsoft.sqlserver.jdbc.SQLServerDriver", "SQL Server",
+                    "ballerinax/mssql.driver", "com.microsoft.sqlserver:mssql-jdbc"};
+            default -> null;
+        };
+        if (driver == null) {
+            return;
+        }
+        try {
+            Class.forName(driver[0], false, Database.class.getClassLoader());
+        } catch (ClassNotFoundException e) {
+            throw new IllegalStateException("the " + driver[1] + " JDBC driver is missing; in a Ballerina integration"
+                    + " add `import " + driver[2] + " as _;`, in Java add " + driver[3]);
+        }
     }
 
     public static Database sqlite(String path) {
@@ -75,6 +119,8 @@ public final class Database implements AutoCloseable {
         sqliteConfig.setBusyTimeout(30_000);
         sqliteConfig.setTransactionMode(SQLiteConfig.TransactionMode.IMMEDIATE);
         sqliteConfig.enforceForeignKeys(false);
+        // STARTS_WITH compiles to LIKE, which must be case-sensitive as on the other databases.
+        sqliteConfig.enableCaseSensitiveLike(true);
         SQLiteDataSource sqlite = new SQLiteDataSource(sqliteConfig);
         sqlite.setUrl("jdbc:sqlite:" + path);
         HikariConfig config = new HikariConfig();
@@ -98,6 +144,8 @@ public final class Database implements AutoCloseable {
         return dialect;
     }
 
+    private static final java.util.regex.Pattern CREATE_STATEMENT = java.util.regex.Pattern.compile(
+            "(?is)^CREATE\\s+(?:UNIQUE\\s+)?(?:TABLE|INDEX)\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(\\w+)");
     // Any constant works; it only has to be the same for every engine version.
     private static final long SCHEMA_LOCK_KEY = 0x5752_4B46_4C4F_5701L;
 
@@ -111,31 +159,72 @@ public final class Database implements AutoCloseable {
         } catch (IOException e) {
             throw new IllegalStateException("cannot read schema", e);
         }
-        inTx(tx -> {
-            try (Statement st = tx.connection().createStatement()) {
-                if (dialect.clustered()) {
-                    // CREATE ... IF NOT EXISTS races between engines starting together on an empty database.
-                    st.execute("SELECT pg_advisory_xact_lock(" + SCHEMA_LOCK_KEY + ")");
+        // Each object is created only when the catalog lacks it: CREATE ... IF NOT EXISTS locks the table even when
+        // the object exists (Postgres and Oracle), which deadlocks or fails against engines already writing to it.
+        if (dialect.transactionalDdl()) {
+            inTx(tx -> {
+                try (Statement st = tx.connection().createStatement()) {
+                    if (dialect == Dialect.POSTGRES) {
+                        // Engines starting together on an empty database create the schema one at a time.
+                        st.execute("SELECT pg_advisory_xact_lock(" + SCHEMA_LOCK_KEY + ")");
+                    }
+                    for (String sql : splitStatements(script)) {
+                        if (!objectExists(tx.connection(), createdObject(sql))) {
+                            st.execute(sql);
+                        }
+                    }
                 }
-                for (String sql : splitStatements(script)) {
+                return null;
+            });
+            return;
+        }
+        // The others commit each DDL statement on its own; one that another engine ran meanwhile is skipped.
+        try (Connection conn = dataSource.getConnection(); Statement st = conn.createStatement()) {
+            for (String sql : splitStatements(script)) {
+                if (objectExists(conn, createdObject(sql))) {
+                    continue;
+                }
+                try {
                     st.execute(sql);
+                } catch (SQLException e) {
+                    if (!dialect.isAlreadyExists(e)) {
+                        throw new StoreException(e);
+                    }
                 }
             }
-            return null;
-        });
+        } catch (SQLException e) {
+            throw new StoreException(e);
+        }
+    }
+
+    // The table or index a CREATE statement makes, or null for another statement.
+    private static String createdObject(String sql) {
+        java.util.regex.Matcher m = CREATE_STATEMENT.matcher(sql);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private boolean objectExists(Connection conn, String name) throws SQLException {
+        if (name == null) {
+            return false;
+        }
+        try (PreparedStatement ps = conn.prepareStatement(dialect.catalogQuery())) {
+            for (int i = 1; i <= dialect.catalogBinds(); i++) {
+                ps.setString(i, name);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getLong(1) > 0;
+            }
+        }
     }
 
     // Refuses a schema written for a newer engine; with manageSchema, records this engine's level on a new database.
     public void checkSchema(int engineLevel, boolean manage) {
         inTx(tx -> {
             if (manage) {
-                String insert = "INSERT INTO wf_schema_version (id, version, min_engine) VALUES (1, ?, ?)"
-                        + " ON CONFLICT DO NOTHING";
-                try (PreparedStatement ps = tx.connection().prepareStatement(insert)) {
+                tx.insertIgnore("INSERT INTO wf_schema_version (id, version, min_engine) VALUES (1, ?, ?)", ps -> {
                     ps.setInt(1, engineLevel);
                     ps.setInt(2, engineLevel);
-                    ps.executeUpdate();
-                }
+                });
             }
             try (PreparedStatement ps = tx.connection().prepareStatement(
                     "SELECT version, min_engine FROM wf_schema_version WHERE id = 1");
@@ -172,6 +261,8 @@ public final class Database implements AutoCloseable {
                     result = fn.apply(tx);
                     if (dialect == Dialect.POSTGRES) {
                         notifyCluster(conn, tx.publishedKeys());
+                    } else if (dialect.clustered()) {
+                        PollingListener.publish(conn, dialect, tx.publishedKeys());
                     }
                     conn.commit();
                 } catch (Throwable t) {

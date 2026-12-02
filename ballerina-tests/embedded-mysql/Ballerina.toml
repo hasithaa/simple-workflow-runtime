@@ -1,0 +1,18 @@
+[package]
+org = "smoke"
+name = "embedded_mysql"
+version = "0.1.0"
+distribution = "2201.14.0"
+
+# Both packages come from the local repository the test script fills (an isolated Ballerina home).
+[[dependency]]
+org = "ballerina"
+name = "workflow"
+version = "1.0.5"
+repository = "local"
+
+[[dependency]]
+org = "ballerina"
+name = "workflow.runtime"
+version = "0.1.0"
+repository = "local"

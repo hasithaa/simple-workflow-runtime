@@ -19,6 +19,7 @@ import ballerina/lang.runtime;
 import ballerina/workflow;
 import ballerina/workflow.management;
 import ballerina/workflow.runtime as _;
+import ballerinax/postgresql.driver as _;
 
 const TAG = "[billing]";
 

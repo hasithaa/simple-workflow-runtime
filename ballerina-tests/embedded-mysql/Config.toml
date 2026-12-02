@@ -1,0 +1,8 @@
+[ballerina.workflow]
+mode = "EMBEDDED"
+
+[ballerina.workflow.embedded]
+database = "mysql"
+url = "jdbc:mysql://localhost:23306/swr"
+user = "swr"
+password = "swr-test"

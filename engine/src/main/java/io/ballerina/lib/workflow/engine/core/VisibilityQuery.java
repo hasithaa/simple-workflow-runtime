@@ -144,9 +144,8 @@ final class VisibilityQuery {
                         && column.type() != IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD_LIST) {
                     throw Errors.invalidArgument("STARTS_WITH needs a Keyword attribute, not " + name);
                 }
-                params.add(prefix.text().length());
-                params.add(prefix.text());
-                return "substr(" + column.sql() + ", 1, ?) = ?";
+                params.add(likePrefix(prefix.text()));
+                return column.sql() + " LIKE ? ESCAPE '!'";
             });
         }
         Token op = expect(Kind.OP);
@@ -405,5 +404,17 @@ final class VisibilityQuery {
         }
         out.add(new Token(Kind.END, "end of query"));
         return out;
+    }
+
+    // A LIKE pattern matching values that start with prefix; '!' escapes the wildcards (and SQL Server's '[').
+    static String likePrefix(String prefix) {
+        StringBuilder out = new StringBuilder();
+        for (char c : prefix.toCharArray()) {
+            if (c == '!' || c == '%' || c == '_' || c == '[') {
+                out.append('!');
+            }
+            out.append(c);
+        }
+        return out.append('%').toString();
     }
 }

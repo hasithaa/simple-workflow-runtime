@@ -54,6 +54,9 @@ public final class MutableState extends Extensible {
     public String deploymentName;
     public int versioningBehavior;
     public long executionExpirationMs;
+    // The start's retry policy (serialized RetryPolicy) and this run's attempt under it.
+    public byte[] retryPolicy;
+    public int attempt = 1;
     public boolean cancelRequested;
     public String parentNamespaceId;
     public String parentNamespaceName;
@@ -73,6 +76,8 @@ public final class MutableState extends Extensible {
     public List<byte[]> bufferedEvents = new ArrayList<>();
     public Map<String, byte[]> searchAttributes = new TreeMap<>();
     public Map<String, byte[]> memo = new TreeMap<>();
+    // Request ids of signals already applied: a client retry of a signal that committed is not applied twice.
+    public java.util.LinkedHashSet<String> signalRequestIds = new java.util.LinkedHashSet<>();
 
     @JsonIgnore
     public boolean isRunning() {

@@ -216,11 +216,16 @@ final class Verifier {
                 && "ok".equals(a.outcome)).count();
         long updatesSent = in.actions.stream().filter(a -> a.kind.equals("update") && id.equals(a.target)
                 && "ok".equals(a.outcome)).count();
-        if (signals != signalsSent) {
+        // A call that failed while an engine crashed may still have committed; such calls count either way.
+        long signalsUnknown = in.disturbed ? in.actions.stream().filter(a -> a.kind.equals("signal")
+                && id.equals(a.target) && "error".equals(a.outcome)).count() : 0;
+        long updatesUnknown = in.disturbed ? in.actions.stream().filter(a -> a.kind.equals("update")
+                && id.equals(a.target) && "error".equals(a.outcome)).count() : 0;
+        if (signals < signalsSent || signals > signalsSent + signalsUnknown) {
             report.add(id, "outcome.signalCount", "history has " + signals + " signals, driver had " + signalsSent
-                    + " accepted");
+                    + " accepted" + (signalsUnknown > 0 ? " and " + signalsUnknown + " unknown" : ""));
         }
-        if (accepted != updatesSent || updatesCompleted != accepted) {
+        if (accepted < updatesSent || accepted > updatesSent + updatesUnknown || updatesCompleted != accepted) {
             report.add(id, "outcome.updateCount", "history has " + accepted + " accepted and " + updatesCompleted
                     + " completed updates, driver had " + updatesSent + " accepted");
         }

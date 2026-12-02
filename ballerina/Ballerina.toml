@@ -19,16 +19,12 @@ version = "0.1.0"
 path = "../engine/build/libs/engine-0.1.0-SNAPSHOT.jar"
 
 # Temporal, gRPC, protobuf and Jackson come with ballerina/workflow, and slf4j with the Ballerina runtime;
-# these are the engine's own.
+# these are the engine's own. SQLite, the default database, is built in; for Postgres, MySQL or Oracle the
+# integration imports the driver package (ballerinax/postgresql.driver, mysql.driver or oracledb.driver).
 [[platform.java25.dependency]]
 groupId = "com.zaxxer"
 artifactId = "HikariCP"
 version = "6.3.0"
-
-[[platform.java25.dependency]]
-groupId = "org.postgresql"
-artifactId = "postgresql"
-version = "42.7.7"
 
 [[platform.java25.dependency]]
 groupId = "org.xerial"

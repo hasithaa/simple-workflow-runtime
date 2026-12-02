@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.ballerina.lib.workflow.engine.store.ConflictException;
+import io.ballerina.lib.workflow.engine.store.Dialect;
 import io.ballerina.lib.workflow.engine.store.Tx;
 import io.temporal.api.history.v1.History;
 import io.temporal.api.history.v1.HistoryEvent;
@@ -97,8 +98,9 @@ final class ExecutionStore {
     }
 
     Loaded load(Tx tx, String namespaceId, String runId, boolean forUpdate) throws SQLException {
-        String sql = "SELECT state, db_version FROM wf_executions WHERE namespace_id = ? AND run_id = ?"
-                + (forUpdate ? tx.dialect().forUpdate() : "");
+        Dialect.Lock lock = forUpdate ? Dialect.Lock.UPDATE : Dialect.Lock.NONE;
+        String sql = "SELECT state, db_version FROM " + tx.dialect().from("wf_executions", lock)
+                + " WHERE namespace_id = ? AND run_id = ?" + tx.dialect().lockClause(lock);
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setString(1, namespaceId);
             ps.setString(2, runId);
@@ -153,8 +155,9 @@ final class ExecutionStore {
     }
 
     CurrentExecution current(Tx tx, String namespaceId, String workflowId, boolean forUpdate) throws SQLException {
-        String sql = "SELECT run_id, status, request_id FROM wf_current_executions WHERE namespace_id = ?"
-                + " AND workflow_id = ?" + (forUpdate ? tx.dialect().forUpdate() : "");
+        Dialect.Lock lock = forUpdate ? Dialect.Lock.UPDATE : Dialect.Lock.NONE;
+        String sql = "SELECT run_id, status, request_id FROM " + tx.dialect().from("wf_current_executions", lock)
+                + " WHERE namespace_id = ? AND workflow_id = ?" + tx.dialect().lockClause(lock);
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setString(1, namespaceId);
             ps.setString(2, workflowId);
@@ -269,19 +272,22 @@ final class ExecutionStore {
 
     TaskRow claimTask(Tx tx, String namespaceId, String taskQueue, int kind, int otherKind, BuildFilter build)
             throws SQLException {
-        String sql = "SELECT id, kind, workflow_id, run_id, scheduled_event_id, attempt, build_id FROM wf_tasks"
+        String sql = "SELECT id, kind, workflow_id, run_id, scheduled_event_id, attempt, build_id FROM "
+                + tx.dialect().from("wf_tasks", Dialect.Lock.SKIP_LOCKED)
                 + " WHERE namespace_id = ? AND task_queue = ? AND kind IN (?, ?) AND visible_ms <= "
-                + tx.dialect().nowMillis() + build.sql() + " ORDER BY visible_ms, id LIMIT 1"
-                + tx.dialect().skipLocked();
+                + tx.dialect().nowMillis() + build.sql() + " ORDER BY visible_ms, id" + tx.lockedLimit()
+                + tx.dialect().lockClause(Dialect.Lock.SKIP_LOCKED);
         TaskRow row;
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setString(1, namespaceId);
             ps.setString(2, taskQueue);
             ps.setInt(3, kind);
             ps.setInt(4, otherKind);
+            int next = 5;
             if (build.buildId() != null) {
-                ps.setString(5, build.buildId());
+                ps.setString(next++, build.buildId());
             }
+            tx.limitLocked(ps, next, 1);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
                     return null;
@@ -321,7 +327,7 @@ final class ExecutionStore {
 
     List<Long> dueTimerIds(Tx tx, int limit) throws SQLException {
         String sql = "SELECT id FROM wf_timers WHERE kind <= " + MAX_KNOWN_TIMER_KIND + " AND due_ms <= "
-                + tx.dialect().nowMillis() + " ORDER BY due_ms, id LIMIT ?";
+                + tx.dialect().nowMillis() + " ORDER BY due_ms, id" + tx.dialect().limit();
         List<Long> ids = new ArrayList<>();
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setInt(1, limit);
@@ -336,11 +342,14 @@ final class ExecutionStore {
 
     // Leases up to limit due timers this engine knows; rows leased by another live engine are skipped.
     List<TimerRow> leaseDueTimers(Tx tx, int limit, long leaseMs) throws SQLException {
+        if (!tx.dialect().hasReturning()) {
+            return leaseDueTimersInTwoSteps(tx, limit, leaseMs);
+        }
         String now = tx.dialect().nowMillis();
         String sql = "UPDATE wf_timers SET lease_ms = " + now + " + ? WHERE id IN (SELECT id FROM wf_timers"
                 + " WHERE kind <= " + MAX_KNOWN_TIMER_KIND + " AND due_ms <= " + now
                 + " AND (lease_ms IS NULL OR lease_ms <= " + now + ") ORDER BY due_ms, id LIMIT ?"
-                + tx.dialect().skipLocked() + ")"
+                + tx.dialect().lockClause(Dialect.Lock.SKIP_LOCKED) + ")"
                 + " RETURNING id, namespace_id, workflow_id, run_id, kind, ref_id, ref_text, attempt";
         List<TimerRow> rows = new ArrayList<>();
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
@@ -351,6 +360,38 @@ final class ExecutionStore {
                     rows.add(new TimerRow(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4),
                             rs.getInt(5), rs.getLong(6), rs.getString(7), rs.getInt(8)));
                 }
+            }
+        }
+        return rows;
+    }
+
+    // Without UPDATE ... RETURNING (MySQL, Oracle): lock the due rows, then lease them.
+    private List<TimerRow> leaseDueTimersInTwoSteps(Tx tx, int limit, long leaseMs) throws SQLException {
+        String now = tx.dialect().nowMillis();
+        String sql = "SELECT id, namespace_id, workflow_id, run_id, kind, ref_id, ref_text, attempt FROM "
+                + tx.dialect().from("wf_timers", Dialect.Lock.SKIP_LOCKED)
+                + " WHERE kind <= " + MAX_KNOWN_TIMER_KIND + " AND due_ms <= " + now
+                + " AND (lease_ms IS NULL OR lease_ms <= " + now + ") ORDER BY due_ms, id" + tx.lockedLimit()
+                + tx.dialect().lockClause(Dialect.Lock.SKIP_LOCKED);
+        List<TimerRow> rows = new ArrayList<>();
+        try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
+            tx.limitLocked(ps, 1, limit);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next() && rows.size() < limit) {
+                    rows.add(new TimerRow(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4),
+                            rs.getInt(5), rs.getLong(6), rs.getString(7), rs.getInt(8)));
+                }
+            }
+        }
+        if (!rows.isEmpty()) {
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "UPDATE wf_timers SET lease_ms = " + now + " + ? WHERE id = ?")) {
+                for (TimerRow row : rows) {
+                    ps.setLong(1, leaseMs);
+                    ps.setLong(2, row.id());
+                    ps.addBatch();
+                }
+                ps.executeBatch();
             }
         }
         return rows;
@@ -409,8 +450,9 @@ final class ExecutionStore {
     }
 
     TimerRow claimTimer(Tx tx, long id) throws SQLException {
-        String sql = "SELECT id, namespace_id, workflow_id, run_id, kind, ref_id, ref_text, attempt FROM wf_timers"
-                + " WHERE id = ? AND kind <= " + MAX_KNOWN_TIMER_KIND + tx.dialect().skipLocked();
+        String sql = "SELECT id, namespace_id, workflow_id, run_id, kind, ref_id, ref_text, attempt FROM "
+                + tx.dialect().from("wf_timers", Dialect.Lock.SKIP_LOCKED) + " WHERE id = ? AND kind <= "
+                + MAX_KNOWN_TIMER_KIND + tx.dialect().lockClause(Dialect.Lock.SKIP_LOCKED);
         TimerRow row;
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setLong(1, id);
@@ -447,23 +489,19 @@ final class ExecutionStore {
     }
 
     long insertQuery(Tx tx, String namespaceId, String runId, byte[] request) throws SQLException {
-        String sql = "INSERT INTO wf_queries (namespace_id, run_id, request, state, created_ms)"
-                + " VALUES (?, ?, ?, ?, " + tx.dialect().nowMillis() + ") RETURNING id";
-        try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
-            ps.setString(1, namespaceId);
-            ps.setString(2, runId);
-            ps.setBytes(3, request);
-            ps.setInt(4, QUERY_PENDING);
-            try (ResultSet rs = ps.executeQuery()) {
-                rs.next();
-                return rs.getLong(1);
-            }
-        }
+        return tx.insertReturningId("INSERT INTO wf_queries (namespace_id, run_id, request, state, created_ms)"
+                + " VALUES (?, ?, ?, ?, " + tx.dialect().nowMillis() + ")", ps -> {
+                    ps.setString(1, namespaceId);
+                    ps.setString(2, runId);
+                    ps.setBytes(3, request);
+                    ps.setInt(4, QUERY_PENDING);
+                });
     }
 
     QueryRow loadQuery(Tx tx, long id, boolean forUpdate) throws SQLException {
-        String sql = "SELECT id, namespace_id, run_id, state, request, result FROM wf_queries WHERE id = ?"
-                + (forUpdate ? tx.dialect().forUpdate() : "");
+        Dialect.Lock lock = forUpdate ? Dialect.Lock.UPDATE : Dialect.Lock.NONE;
+        String sql = "SELECT id, namespace_id, run_id, state, request, result FROM "
+                + tx.dialect().from("wf_queries", lock) + " WHERE id = ?" + tx.dialect().lockClause(lock);
         try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
             ps.setLong(1, id);
             try (ResultSet rs = ps.executeQuery()) {

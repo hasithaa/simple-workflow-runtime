@@ -230,13 +230,25 @@ final class Commands {
                 return false;
             }
             case COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION -> {
+                var failure = command.getFailWorkflowExecutionCommandAttributes().getFailure();
+                Ops.WorkflowRetry retry = Ops.workflowRetry(ms, failure, m.nowMs);
+                // As Temporal's server does: the failed event names the next attempt's run, which replays (a
+                // continued-as-new event, as the test server writes, does not match the workflow's fail command).
+                String newRunId = retry.retries() ? UUID.randomUUID().toString() : null;
+                var failed = WorkflowExecutionFailedEventAttributes.newBuilder()
+                        .setFailure(failure)
+                        .setRetryState(retry.state())
+                        .setWorkflowTaskCompletedEventId(completedEventId);
+                if (newRunId != null) {
+                    failed.setNewExecutionRunId(newRunId);
+                }
                 ops.add(m, HistoryEvent.newBuilder()
                         .setEventType(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED)
-                        .setWorkflowExecutionFailedEventAttributes(WorkflowExecutionFailedEventAttributes.newBuilder()
-                                .setFailure(command.getFailWorkflowExecutionCommandAttributes().getFailure())
-                                .setRetryState(RetryState.RETRY_STATE_RETRY_POLICY_NOT_SET)
-                                .setWorkflowTaskCompletedEventId(completedEventId)));
-                ops.close(m, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_FAILED);
+                        .setWorkflowExecutionFailedEventAttributes(failed));
+                ops.close(m, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_FAILED, newRunId != null);
+                if (newRunId != null) {
+                    ops.startRetry(m, newRunId, retry, failure);
+                }
                 return false;
             }
             case COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION -> {

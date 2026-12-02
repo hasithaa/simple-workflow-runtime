@@ -31,6 +31,7 @@ import io.temporal.api.common.v1.SearchAttributes;
 import io.temporal.api.common.v1.WorkflowExecution;
 import io.temporal.api.common.v1.WorkflowType;
 import io.temporal.api.enums.v1.ContinueAsNewInitiator;
+import io.temporal.api.enums.v1.RetryState;
 import io.temporal.api.enums.v1.EventType;
 import io.temporal.api.enums.v1.ParentClosePolicy;
 import io.temporal.api.enums.v1.TaskQueueKind;
@@ -57,6 +58,9 @@ import java.util.UUID;
 
 // Building blocks every state transition uses: events, buffering, tasks, timers, outbox rows, closing and new runs.
 final class Ops {
+    // Retries arrive within seconds; older ids only grow the state.
+    private static final int MAX_SIGNAL_REQUEST_IDS = 1000;
+
     // Marks a buffered close event whose started event gets its id when the buffer is flushed.
     static final long STARTED_IS_PREVIOUS = -1;
     static final String STICKY_SCHEDULE_TO_START = "SCHEDULE_TO_START";
@@ -275,6 +279,11 @@ final class Ops {
     // ---------------------------------------------------------------- lifecycle
 
     void close(Mutation m, WorkflowExecutionStatus status) throws SQLException {
+        close(m, status, status == WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW);
+    }
+
+    // continues: a new run of the workflow follows (continue-as-new or a retry), so a parent hears only of the last.
+    void close(Mutation m, WorkflowExecutionStatus status, boolean continues) throws SQLException {
         MutableState ms = m.ms;
         ms.status = status.getNumber();
         ms.closeMs = m.nowMs;
@@ -299,7 +308,7 @@ final class Ops {
         ms.children.clear();
         ms.externalSignals.clear();
         ms.externalCancels.clear();
-        if (ms.parentRunId != null && status != WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW) {
+        if (ms.parentRunId != null && !continues) {
             outbox(m, ms.parentNamespaceId, ms.parentWorkflowId, ms.parentRunId, ExecutionStore.TIMER_CHILD_CLOSED,
                     ms.parentInitiatedEventId, ms.namespaceId + "|" + ms.runId);
         }
@@ -351,6 +360,20 @@ final class Ops {
                 .setWorkflowExecutionCancelRequestedEventAttributes(attrs));
     }
 
+    // Records a signal's request id; false if this run already applied a signal with it (a client retry).
+    static boolean firstSignal(MutableState ms, String requestId) {
+        if (requestId == null || requestId.isEmpty()) {
+            return true;
+        }
+        if (!ms.signalRequestIds.add(requestId)) {
+            return false;
+        }
+        while (ms.signalRequestIds.size() > MAX_SIGNAL_REQUEST_IDS) {
+            ms.signalRequestIds.remove(ms.signalRequestIds.iterator().next());
+        }
+        return true;
+    }
+
     void signal(Mutation m, String name, Payloads input, String identity, Header header, WorkflowExecution external)
             throws SQLException {
         WorkflowExecutionSignaledEventAttributes.Builder attrs = WorkflowExecutionSignaledEventAttributes.newBuilder()
@@ -364,6 +387,90 @@ final class Ops {
         addOrBuffer(m, HistoryEvent.newBuilder()
                 .setEventType(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
                 .setWorkflowExecutionSignaledEventAttributes(attrs));
+    }
+
+    // What the start's retry policy says about a failed or timed-out run (failure is null for a timeout).
+    record WorkflowRetry(RetryState state, long delayMs) {
+        boolean retries() {
+            return state == RetryState.RETRY_STATE_IN_PROGRESS;
+        }
+    }
+
+    // Temporal's rules: no policy, a non-retryable failure, the last attempt, or a backoff past the execution
+    // expiration ends the workflow; otherwise the next attempt starts after the backoff.
+    static WorkflowRetry workflowRetry(MutableState ms, Failure failure, long nowMs) {
+        if (ms.retryPolicy == null) {
+            return new WorkflowRetry(RetryState.RETRY_STATE_RETRY_POLICY_NOT_SET, 0);
+        }
+        RetryPolicy policy;
+        try {
+            policy = RetryPolicy.parseFrom(ms.retryPolicy);
+        } catch (com.google.protobuf.InvalidProtocolBufferException e) {
+            throw new IllegalStateException("unreadable retry policy of run " + ms.runId, e);
+        }
+        if (failure != null && failure.hasApplicationFailureInfo()) {
+            var info = failure.getApplicationFailureInfo();
+            if (info.getNonRetryable() || policy.getNonRetryableErrorTypesList().contains(info.getType())) {
+                return new WorkflowRetry(RetryState.RETRY_STATE_NON_RETRYABLE_FAILURE, 0);
+            }
+        }
+        if (policy.getMaximumAttempts() > 0 && ms.attempt >= policy.getMaximumAttempts()) {
+            return new WorkflowRetry(RetryState.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, 0);
+        }
+        long initial = policy.hasInitialInterval() ? millis(policy.getInitialInterval()) : 1000;
+        double coefficient = policy.getBackoffCoefficient() > 0 ? policy.getBackoffCoefficient() : 2.0;
+        long maximum = policy.hasMaximumInterval() ? millis(policy.getMaximumInterval()) : 100 * initial;
+        long delay = (long) Math.min(maximum, initial * Math.pow(coefficient, ms.attempt - 1));
+        if (failure != null && failure.hasApplicationFailureInfo()
+                && failure.getApplicationFailureInfo().hasNextRetryDelay()) {
+            delay = millis(failure.getApplicationFailureInfo().getNextRetryDelay());
+        }
+        if (ms.executionExpirationMs > 0 && nowMs + delay >= ms.executionExpirationMs) {
+            return new WorkflowRetry(RetryState.RETRY_STATE_TIMEOUT, 0);
+        }
+        return new WorkflowRetry(RetryState.RETRY_STATE_IN_PROGRESS, delay);
+    }
+
+    // Starts the next attempt as newRunId, from the closed run's start event; the caller closed the run.
+    void startRetry(Mutation m, String newRunId, WorkflowRetry retry, Failure failure) throws SQLException {
+        MutableState ms = m.ms;
+        var started = store.readHistory(m.tx.connection(), ms.namespaceId, ms.runId, 1, 1).get(0)
+                .getWorkflowExecutionStartedEventAttributes();
+        NewRun r = new NewRun();
+        r.namespaceId = ms.namespaceId;
+        r.namespaceName = ms.namespaceName;
+        r.workflowId = ms.workflowId;
+        r.runId = newRunId;
+        r.firstRunId = ms.firstRunId;
+        r.continuedFromRunId = ms.runId;
+        r.initiator = ContinueAsNewInitiator.CONTINUE_AS_NEW_INITIATOR_RETRY;
+        r.workflowType = started.getWorkflowType();
+        r.taskQueue = ms.taskQueue;
+        r.input = started.getInput();
+        r.executionTimeout = started.getWorkflowExecutionTimeout();
+        r.runTimeout = started.getWorkflowRunTimeout();
+        r.taskTimeout = started.getWorkflowTaskTimeout();
+        r.executionExpirationMs = ms.executionExpirationMs;
+        r.startDelayMs = retry.delayMs();
+        r.identity = started.getIdentity();
+        r.header = started.getHeader();
+        r.memo = Memo.newBuilder().putAllFields(HistoryEngine.payloadMap(ms.memo)).build();
+        r.searchAttributes = SearchAttributes.newBuilder()
+                .putAllIndexedFields(HistoryEngine.payloadMap(ms.searchAttributes)).build();
+        r.retryPolicy = started.getRetryPolicy();
+        r.attempt = ms.attempt + 1;
+        r.continuedFailure = failure;
+        r.buildId = ms.buildId;
+        r.deploymentName = ms.deploymentName;
+        r.parentNamespaceId = ms.parentNamespaceId;
+        r.parentNamespaceName = ms.parentNamespaceName;
+        r.parentWorkflowId = ms.parentWorkflowId;
+        r.parentRunId = ms.parentRunId;
+        r.parentInitiatedEventId = ms.parentInitiatedEventId;
+        r.rootWorkflowId = ms.rootWorkflowId;
+        r.rootRunId = ms.rootRunId;
+        Mutation next = createRun(m.tx, r, null);
+        store.replaceCurrent(m.tx, next.ms, null);
     }
 
     // Everything a new run needs; start, signal-with-start, continue-as-new and child start fill it.
@@ -387,6 +494,7 @@ final class Ops {
         Memo memo = Memo.getDefaultInstance();
         SearchAttributes searchAttributes = SearchAttributes.getDefaultInstance();
         RetryPolicy retryPolicy;
+        int attempt = 1;
         // A child on its parent's task queue starts pinned to the parent's version.
         String buildId;
         String deploymentName;
@@ -438,6 +546,8 @@ final class Ops {
         ms.rootRunId = r.rootRunId;
         ms.buildId = r.buildId;
         ms.deploymentName = r.deploymentName;
+        ms.attempt = r.attempt;
+        ms.retryPolicy = r.retryPolicy == null ? null : r.retryPolicy.toByteArray();
         SearchAttributeIndex.upsert(ms, r.searchAttributes.getIndexedFieldsMap());
         r.memo.getFieldsMap().forEach((k, v) -> ms.memo.put(k, v.toByteArray()));
 
@@ -452,7 +562,7 @@ final class Ops {
                 .setOriginalExecutionRunId(ms.runId)
                 .setFirstExecutionRunId(ms.firstRunId)
                 .setIdentity(r.identity)
-                .setAttempt(1)
+                .setAttempt(r.attempt)
                 .setHeader(r.header)
                 .setMemo(r.memo)
                 .setSearchAttributes(r.searchAttributes)

@@ -54,7 +54,35 @@ dependencies {
     testImplementation platform("org.junit:junit-bom:${junitVersion}")
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testRuntimeOnly "com.mysql:mysql-connector-j:${mysqlJdbcVersion}"
+    testRuntimeOnly "com.oracle.database.jdbc:ojdbc11:${oracleJdbcVersion}"
+    testRuntimeOnly "com.microsoft.sqlserver:mssql-jdbc:${mssqlJdbcVersion}"
     testRuntimeOnly "org.slf4j:slf4j-simple:${slf4jVersion}"
+}
+
+// JDBC drivers the standalone server carries; the engine jar an integration packs does not depend on them.
+configurations {
+    serverDrivers
+}
+
+dependencies {
+    serverDrivers "com.mysql:mysql-connector-j:${mysqlJdbcVersion}"
+    serverDrivers "com.oracle.database.jdbc:ojdbc11:${oracleJdbcVersion}"
+    serverDrivers "com.microsoft.sqlserver:mssql-jdbc:${mssqlJdbcVersion}"
+}
+
+startScripts {
+    classpath += configurations.serverDrivers
+}
+
+distributions {
+    main {
+        contents {
+            from(configurations.serverDrivers) {
+                into 'lib'
+            }
+        }
+    }
 }
 
 configurations.configureEach {
@@ -71,6 +99,13 @@ test {
     environment 'SWR_PG_URL', System.getenv('SWR_PG_URL') ?: ''
     environment 'SWR_PG_USER', System.getenv('SWR_PG_USER') ?: 'swr'
     environment 'SWR_PG_PASSWORD', System.getenv('SWR_PG_PASSWORD') ?: 'swr-test'
+    // MySQL, Oracle and SQL Server tests run when SWR_MYSQL_URL, SWR_ORACLE_URL or SWR_MSSQL_URL is set (README
+    // shows the containers).
+    ['SWR_MYSQL', 'SWR_ORACLE', 'SWR_MSSQL'].each { db ->
+        environment "${db}_URL", System.getenv("${db}_URL") ?: ''
+        environment "${db}_USER", System.getenv("${db}_USER") ?: 'swr'
+        environment "${db}_PASSWORD", System.getenv("${db}_PASSWORD") ?: 'swr-test'
+    }
     systemProperty 'org.slf4j.simpleLogger.defaultLogLevel', System.getenv('SWR_LOG_LEVEL') ?: 'warn'
     testLogging {
         events 'failed', 'skipped'

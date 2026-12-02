@@ -183,8 +183,11 @@ public final class HistoryEngine {
         if (req.hasRetryPolicy()) {
             r.retryPolicy = req.getRetryPolicy();
         }
-        Ops.MutationHook signal = m -> ops.signal(m, req.getSignalName(), req.getSignalInput(), req.getIdentity(),
-                req.getHeader(), null);
+        Ops.MutationHook signal = m -> {
+            if (Ops.firstSignal(m.ms, req.getRequestId())) {
+                ops.signal(m, req.getSignalName(), req.getSignalInput(), req.getIdentity(), req.getHeader(), null);
+            }
+        };
         return withStartRetry(() -> db.inTx(tx -> startRun(tx, r, req.getRequestId(), req.getWorkflowIdReusePolicy(),
                 req.getWorkflowIdConflictPolicy(), signal, signal)));
     }
@@ -277,7 +280,9 @@ public final class HistoryEngine {
         String runId = resolveRunId(namespaceId, req.getWorkflowExecution());
         mutate(namespaceId, runId, m -> {
             requireRunning(m.ms);
-            ops.signal(m, req.getSignalName(), req.getInput(), req.getIdentity(), req.getHeader(), null);
+            if (Ops.firstSignal(m.ms, req.getRequestId())) {
+                ops.signal(m, req.getSignalName(), req.getInput(), req.getIdentity(), req.getHeader(), null);
+            }
             return null;
         });
     }
@@ -1023,25 +1028,55 @@ public final class HistoryEngine {
         return true;
     }
 
+    // A run timeout is retried like a failure when the start's retry policy allows it, as in Temporal.
     private boolean fireRunTimeout(Mutation m) throws SQLException {
         m.ms.workflowTask = null;
         ops.flushBuffered(m);
+        Ops.WorkflowRetry retry = Ops.workflowRetry(m.ms, null, m.nowMs);
+        String newRunId = retry.retries() ? UUID.randomUUID().toString() : null;
+        var timedOut = WorkflowExecutionTimedOutEventAttributes.newBuilder()
+                .setRetryState(retry.retries() || retry.state() == RetryState.RETRY_STATE_RETRY_POLICY_NOT_SET
+                        ? retry.state() : RetryState.RETRY_STATE_TIMEOUT);
+        if (newRunId != null) {
+            timedOut.setNewExecutionRunId(newRunId);
+        }
         ops.add(m, HistoryEvent.newBuilder()
                 .setEventType(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT)
-                .setWorkflowExecutionTimedOutEventAttributes(WorkflowExecutionTimedOutEventAttributes.newBuilder()
-                        .setRetryState(RetryState.RETRY_STATE_TIMEOUT)));
-        ops.close(m, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TIMED_OUT);
+                .setWorkflowExecutionTimedOutEventAttributes(timedOut));
+        ops.close(m, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, newRunId != null);
+        if (newRunId != null) {
+            ops.startRetry(m, newRunId, retry, null);
+        }
         return true;
     }
 
     // ---------------------------------------------------------------- reads
 
+    // The run that retries a failed or timed-out run, or null.
+    private static String retriedAs(HistoryEvent close) {
+        String next = switch (close.getEventType()) {
+            case EVENT_TYPE_WORKFLOW_EXECUTION_FAILED -> close.getWorkflowExecutionFailedEventAttributes()
+                    .getNewExecutionRunId();
+            case EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT -> close.getWorkflowExecutionTimedOutEventAttributes()
+                    .getNewExecutionRunId();
+            default -> "";
+        };
+        return next.isEmpty() ? null : next;
+    }
+
     public GetWorkflowExecutionHistoryResponse getHistory(String namespaceId, GetWorkflowExecutionHistoryRequest req,
                                                           long deadlineMs) throws InterruptedException {
         String runId = resolveRunId(namespaceId, req.getExecution());
-        String key = Notifier.runKey(namespaceId, runId);
         boolean closeOnly = req.getHistoryEventFilterType()
                 == HistoryEventFilterType.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT;
+        // A wait for the workflow's outcome without a run id follows its retries to the last attempt.
+        boolean followRetries = closeOnly && req.getWaitNewEvent() && req.getExecution().getRunId().isEmpty();
+        return getHistory(namespaceId, req, runId, closeOnly, followRetries, deadlineMs);
+    }
+
+    private GetWorkflowExecutionHistoryResponse getHistory(String namespaceId, GetWorkflowExecutionHistoryRequest req,
+            String runId, boolean closeOnly, boolean followRetries, long deadlineMs) throws InterruptedException {
+        String key = Notifier.runKey(namespaceId, runId);
         long fromEventId = req.getNextPageToken().isEmpty() ? 1 : decodePageToken(req.getNextPageToken());
         while (true) {
             long seen = notifier.version(key);
@@ -1051,6 +1086,10 @@ public final class HistoryEngine {
                 if (!ms.isRunning()) {
                     List<HistoryEvent> close = db.read(tx -> store.readHistory(tx.connection(), namespaceId, runId,
                             lastEventId, lastEventId));
+                    String next = followRetries && !close.isEmpty() ? retriedAs(close.get(0)) : null;
+                    if (next != null) {
+                        return getHistory(namespaceId, req, next, true, true, deadlineMs);
+                    }
                     return GetWorkflowExecutionHistoryResponse.newBuilder()
                             .setHistory(History.newBuilder().addAllEvents(close))
                             .build();

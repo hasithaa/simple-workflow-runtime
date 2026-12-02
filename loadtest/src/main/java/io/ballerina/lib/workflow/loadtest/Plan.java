@@ -48,7 +48,7 @@ public final class Plan {
     public String drainTimeout = "120s";
 
     public static final class Database {
-        // sqlite or postgres
+        // sqlite, postgres, mysql, oracle or mssql
         public String type = "sqlite";
         public String path = "build/loadtest.db";
         public String url;
@@ -125,11 +125,11 @@ public final class Plan {
     }
 
     void validate() {
-        if (!database.type.equals("sqlite") && !database.type.equals("postgres")) {
-            throw new IllegalArgumentException("database.type must be sqlite or postgres");
+        if (!java.util.List.of("sqlite", "postgres", "mysql", "oracle", "mssql").contains(database.type)) {
+            throw new IllegalArgumentException("database.type must be sqlite, postgres, mysql, oracle or mssql");
         }
         if (database.type.equals("sqlite") && engines != 1) {
-            throw new IllegalArgumentException("SQLite runs one engine; use postgres for several");
+            throw new IllegalArgumentException("SQLite runs one engine; use postgres, mysql or oracle for several");
         }
         for (Chaos c : chaos) {
             if (c.engine < 1 || c.engine >= engines) {

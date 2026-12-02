@@ -8,7 +8,8 @@ integration share one database; there is no separate workflow server to deploy.
 - **The database is the only shared state.** No cluster membership, no pod-to-pod calls. Executions are
   compare-and-swap rows, and tasks and timers are rows claimed with `FOR UPDATE SKIP LOCKED`. A crashed pod's work is
   picked up by the others through Temporal's own timeouts.
-- **Postgres or SQLite.** Postgres for several pods; SQLite for a single pod, development and tests.
+- **Postgres, MySQL, Oracle or SQLite.** Postgres, MySQL 8 or Oracle 19c+ for several pods; SQLite for a single pod,
+  development and tests. MySQL and Oracle need their JDBC driver on the classpath.
 
 Design: [docs/design.md](docs/design.md).
 
@@ -100,13 +101,21 @@ Java 21.
 ./gradlew build
 ```
 
-The Postgres tests run when `SWR_PG_URL` is set:
+The Postgres, MySQL and Oracle tests run when their URL is set:
 
 ```bash
 docker run -d --name swr-pg -e POSTGRES_USER=swr -e POSTGRES_PASSWORD=swr-test -e POSTGRES_DB=swr \
   -p 127.0.0.1:25432:5432 postgres:16
-SWR_PG_URL=jdbc:postgresql://localhost:25432/swr ./gradlew test
+docker run -d --name swr-mysql -e MYSQL_ROOT_PASSWORD=swr-test -e MYSQL_DATABASE=swr -e MYSQL_USER=swr \
+  -e MYSQL_PASSWORD=swr-test -p 127.0.0.1:23306:3306 mysql:8.4
+docker run -d --name swr-oracle -e ORACLE_PASSWORD=swr-admin -e APP_USER=swr -e APP_USER_PASSWORD=swr-test \
+  -p 127.0.0.1:21521:1521 gvenzl/oracle-free:23-slim-faststart
+SWR_PG_URL=jdbc:postgresql://localhost:25432/swr \
+SWR_MYSQL_URL=jdbc:mysql://localhost:23306/swr \
+SWR_ORACLE_URL=jdbc:oracle:thin:@localhost:21521/FREEPDB1 ./gradlew test
 ```
+
+Chaos load plans for each database: `plans/postgres-chaos.yaml`, `plans/mysql-chaos.yaml`, `plans/oracle-chaos.yaml`.
 
 `SWR_TEST_LOGS=1` prints test output; `SWR_LOG_LEVEL=debug` raises the log level.
 

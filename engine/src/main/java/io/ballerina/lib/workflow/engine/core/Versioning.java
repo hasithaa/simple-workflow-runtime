@@ -20,6 +20,7 @@ package io.ballerina.lib.workflow.engine.core;
 
 import io.ballerina.lib.workflow.engine.ReplayVerifier;
 import io.ballerina.lib.workflow.engine.store.Database;
+import io.ballerina.lib.workflow.engine.store.Dialect;
 import io.ballerina.lib.workflow.engine.store.Tx;
 import io.temporal.api.deployment.v1.WorkerDeploymentOptions;
 import io.temporal.api.enums.v1.WorkerDeploymentVersionStatus;
@@ -130,17 +131,12 @@ public final class Versioning implements AutoCloseable {
         db.inTx(tx -> {
             boolean firstSeen;
             String now1 = tx.dialect().nowMillis();
-            try (PreparedStatement ps = tx.connection().prepareStatement(
-                    "INSERT INTO wf_deployment_versions (namespace_id, deployment, build_id, first_poll_ms,"
-                            + " last_poll_ms) VALUES (?, ?, ?, " + now1 + ", " + now1 + ") ON CONFLICT DO NOTHING"
-                            + " RETURNING build_id")) {
-                ps.setString(1, v.namespaceId());
-                ps.setString(2, v.deployment());
-                ps.setString(3, v.buildId());
-                try (ResultSet rs = ps.executeQuery()) {
-                    firstSeen = rs.next();
-                }
-            }
+            firstSeen = tx.insertIgnore("INSERT INTO wf_deployment_versions (namespace_id, deployment, build_id,"
+                    + " first_poll_ms, last_poll_ms) VALUES (?, ?, ?, " + now1 + ", " + now1 + ")", ps -> {
+                        ps.setString(1, v.namespaceId());
+                        ps.setString(2, v.deployment());
+                        ps.setString(3, v.buildId());
+                    }) == 1;
             if (!firstSeen) {
                 try (PreparedStatement ps = tx.connection().prepareStatement(
                         "UPDATE wf_deployment_versions SET last_poll_ms = " + now1
@@ -151,13 +147,11 @@ public final class Versioning implements AutoCloseable {
                     ps.executeUpdate();
                 }
             }
-            try (PreparedStatement ps = tx.connection().prepareStatement(
-                    "INSERT INTO wf_deployments (namespace_id, deployment, current_build_id, manual, created_ms,"
-                            + " changed_ms) VALUES (?, ?, NULL, 0, " + now1 + ", " + now1 + ") ON CONFLICT DO NOTHING")) {
-                ps.setString(1, v.namespaceId());
-                ps.setString(2, v.deployment());
-                ps.executeUpdate();
-            }
+            tx.insertIgnore("INSERT INTO wf_deployments (namespace_id, deployment, current_build_id, manual,"
+                    + " created_ms, changed_ms) VALUES (?, ?, NULL, 0, " + now1 + ", " + now1 + ")", ps -> {
+                        ps.setString(1, v.namespaceId());
+                        ps.setString(2, v.deployment());
+                    });
             // Automatic promotion: a version polling for the first time is the rollout of a new version.
             String current = loadCurrent(tx, v.namespaceId(), v.deployment(), true);
             boolean manual = isManual(tx, v.namespaceId(), v.deployment());
@@ -199,14 +193,12 @@ public final class Versioning implements AutoCloseable {
             if (!allowNoPollers && !versionExists(tx, namespaceId, deployment, buildId)) {
                 throw Errors.invalidArgument("version " + deployment + "." + buildId + " has no pollers");
             }
-            try (PreparedStatement ps = tx.connection().prepareStatement(
-                    "INSERT INTO wf_deployments (namespace_id, deployment, current_build_id, manual, created_ms,"
-                            + " changed_ms) VALUES (?, ?, NULL, 1, " + tx.dialect().nowMillis() + ", "
-                            + tx.dialect().nowMillis() + ") ON CONFLICT DO NOTHING")) {
-                ps.setString(1, namespaceId);
-                ps.setString(2, deployment);
-                ps.executeUpdate();
-            }
+            tx.insertIgnore("INSERT INTO wf_deployments (namespace_id, deployment, current_build_id, manual,"
+                    + " created_ms, changed_ms) VALUES (?, ?, NULL, 1, " + tx.dialect().nowMillis() + ", "
+                    + tx.dialect().nowMillis() + ")", ps -> {
+                        ps.setString(1, namespaceId);
+                        ps.setString(2, deployment);
+                    });
             String current = loadCurrent(tx, namespaceId, deployment, true);
             promote(tx, namespaceId, deployment, current, buildId, true);
             return null;
@@ -385,7 +377,7 @@ public final class Versioning implements AutoCloseable {
                         + " AND e.build_id IS NOT NULL AND e.build_id != ? AND e.build_id IN (SELECT v.build_id"
                         + " FROM wf_deployment_versions v WHERE v.namespace_id = ? AND v.deployment = ?)"
                         + " AND NOT EXISTS (SELECT 1 FROM wf_upgrade_failures f WHERE f.namespace_id = e.namespace_id"
-                        + " AND f.run_id = e.run_id AND f.to_build = ?) ORDER BY e.start_ms LIMIT ?")) {
+                        + " AND f.run_id = e.run_id AND f.to_build = ?) ORDER BY e.start_ms" + tx.dialect().limit())) {
             ps.setString(1, current.namespaceId());
             ps.setInt(2, WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING_VALUE);
             ps.setString(3, current.buildId());
@@ -404,16 +396,14 @@ public final class Versioning implements AutoCloseable {
 
     private void recordFailure(String namespaceId, String runId, String from, String to, String message) {
         db.inTx(tx -> {
-            try (PreparedStatement ps = tx.connection().prepareStatement(
-                    "INSERT INTO wf_upgrade_failures (namespace_id, run_id, from_build, to_build, message, at_ms)"
-                            + " VALUES (?, ?, ?, ?, ?, " + tx.dialect().nowMillis() + ") ON CONFLICT DO NOTHING")) {
-                ps.setString(1, namespaceId);
-                ps.setString(2, runId);
-                ps.setString(3, from);
-                ps.setString(4, to);
-                ps.setString(5, message.length() > 2000 ? message.substring(0, 2000) : message);
-                ps.executeUpdate();
-            }
+            tx.insertIgnore("INSERT INTO wf_upgrade_failures (namespace_id, run_id, from_build, to_build, message,"
+                    + " at_ms) VALUES (?, ?, ?, ?, ?, " + tx.dialect().nowMillis() + ")", ps -> {
+                        ps.setString(1, namespaceId);
+                        ps.setString(2, runId);
+                        ps.setString(3, from);
+                        ps.setString(4, to);
+                        ps.setString(5, message.length() > 2000 ? message.substring(0, 2000) : message);
+                    });
             return null;
         });
         LOG.warn("run {} stays on version {}: replay on {} failed: {}", runId, from, to, message);
@@ -469,11 +459,15 @@ public final class Versioning implements AutoCloseable {
         }
     }
 
+    private static Dialect.Lock lock(boolean forUpdate) {
+        return forUpdate ? Dialect.Lock.UPDATE : Dialect.Lock.NONE;
+    }
+
     private static String loadCurrent(Tx tx, String namespaceId, String deployment, boolean forUpdate)
             throws SQLException {
         try (PreparedStatement ps = tx.connection().prepareStatement(
-                "SELECT current_build_id FROM wf_deployments WHERE namespace_id = ? AND deployment = ?"
-                        + (forUpdate ? tx.dialect().forUpdate() : ""))) {
+                "SELECT current_build_id FROM " + tx.dialect().from("wf_deployments", lock(forUpdate))
+                        + " WHERE namespace_id = ? AND deployment = ?" + tx.dialect().lockClause(lock(forUpdate)))) {
             ps.setString(1, namespaceId);
             ps.setString(2, deployment);
             try (ResultSet rs = ps.executeQuery()) {

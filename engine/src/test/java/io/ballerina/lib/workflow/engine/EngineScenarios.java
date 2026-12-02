@@ -80,29 +80,55 @@ abstract class EngineScenarios {
         return newEngine(engineId, java.util.concurrent.TimeUnit.DAYS.toMillis(30));
     }
 
+    // Every workflow implementation the scenarios run, for the replay check.
+    static final List<Class<?>> IMPLEMENTATIONS = implementations();
+    private long testStartMs;
+
+    // False runs every scenario on workers without a workflow cache, so each workflow task replays all history.
+    protected boolean workflowCache() {
+        return true;
+    }
+
     @BeforeEach
     void startEngine() {
+        testStartMs = System.currentTimeMillis();
         engine = newEngine("engine-a").start();
         taskQueue = "tq-" + UUID.randomUUID();
-        sdk = new SdkHarness(engine).worker(taskQueue, EngineScenarios::registerAll);
+        SdkHarness harness = new SdkHarness(engine);
+        sdk = (workflowCache() ? harness : harness.withoutCache()).worker(taskQueue, EngineScenarios::registerAll);
     }
 
     @AfterEach
     void stopEngine() {
-        if (sdk != null) {
-            sdk.close();
-        }
-        if (engine != null) {
-            engine.close();
+        try {
+            if (engine != null) {
+                try (SdkHarness check = new SdkHarness(engine)) {
+                    ReplayCheck.assertReplays(check, testStartMs, IMPLEMENTATIONS);
+                }
+            }
+        } finally {
+            if (sdk != null) {
+                sdk.close();
+            }
+            if (engine != null) {
+                engine.close();
+            }
         }
     }
 
+    private static List<Class<?>> implementations() {
+        List<Class<?>> all = new java.util.ArrayList<>(List.of(TestWorkflows.GreeterImpl.class,
+                TestWorkflows.FanOutImpl.class, InteractionWorkflows.ApprovalImpl.class,
+                InteractionWorkflows.ParentImpl.class, InteractionWorkflows.SleeperImpl.class,
+                InteractionWorkflows.CountdownImpl.class, InteractionWorkflows.NotifierImpl.class,
+                InteractionWorkflows.StepsImpl.class, InteractionWorkflows.TaggedImpl.class));
+        all.addAll(List.of(MoreWorkflows.IMPLEMENTATIONS));
+        return List.copyOf(all);
+    }
+
     static void registerAll(Worker worker) {
-        worker.registerWorkflowImplementationTypes(TestWorkflows.GreeterImpl.class, TestWorkflows.FanOutImpl.class,
-                InteractionWorkflows.ApprovalImpl.class, InteractionWorkflows.ParentImpl.class,
-                InteractionWorkflows.SleeperImpl.class, InteractionWorkflows.CountdownImpl.class,
-                InteractionWorkflows.NotifierImpl.class, InteractionWorkflows.StepsImpl.class,
-                InteractionWorkflows.TaggedImpl.class);
+        worker.registerWorkflowImplementationTypes(IMPLEMENTATIONS.toArray(new Class<?>[0]));
+        worker.registerActivitiesImplementations(new MoreWorkflows.ActsImpl());
         worker.registerActivitiesImplementations(new TestWorkflows.GreetingsImpl());
     }
 
@@ -305,6 +331,7 @@ abstract class EngineScenarios {
 
     @Test
     void routesLaterTasksToStickyQueue() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(workflowCache(), "sticky queues need a workflow cache");
         String id = newId();
         newStub(InteractionWorkflows.Steps.class, id).run(3);
         boolean sticky = history(id).stream()
@@ -516,6 +543,253 @@ abstract class EngineScenarios {
         // Another version of the same integration shares it, and the refused engine changed nothing.
         engine = builder("engine-c").namespace(ns).owner("smoke/orders").retention(day).build().start();
         assertEquals(day, engine.namespace(ns).retentionMs());
+    }
+
+    // A client retry of a signal that already committed (its response was lost) must not deliver it twice.
+    @Test
+    void appliesRetriedSignalOnce() {
+        String id = newId();
+        InteractionWorkflows.Approval stub = newStub(InteractionWorkflows.Approval.class, id);
+        WorkflowClient.start(stub::collect);
+        io.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest signal =
+                io.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.newBuilder()
+                        .setNamespace("default")
+                        .setWorkflowExecution(WorkflowExecution.newBuilder().setWorkflowId(id))
+                        .setSignalName("approve")
+                        .setInput(io.temporal.common.converter.DefaultDataConverter.STANDARD_INSTANCE
+                                .toPayloads("ann").orElseThrow())
+                        .setRequestId(UUID.randomUUID().toString())
+                        .build();
+        sdk.stubs.blockingStub().signalWorkflowExecution(signal);
+        sdk.stubs.blockingStub().signalWorkflowExecution(signal);
+        assertEquals(List.of("ann"), stub.approvals());
+        stub.approve("done");
+        assertEquals(List.of("ann", "done"), WorkflowStub.fromTyped(stub).getResult(List.class));
+        assertEquals(2, history(id).stream()
+                .filter(e -> e.getEventType() == EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED).count());
+    }
+
+    // ---------------------------------------------------------------- scenarios beyond the basics
+
+    // Temporal ids are case-sensitive; databases with case-insensitive text would make these one workflow.
+    @Test
+    void keepsIdsThatDifferOnlyInCase() {
+        String base = newId();
+        assertEquals("Hello Upper (attempt 1)", newStub(TestWorkflows.Greeter.class, base + "-Order").greet("Upper"));
+        assertEquals("Hello Lower (attempt 1)", newStub(TestWorkflows.Greeter.class, base + "-order").greet("Lower"));
+        assertTrue(!describe(base + "-Order").getExecution().getRunId()
+                .equals(describe(base + "-order").getExecution().getRunId()));
+    }
+
+    @Test
+    void recordsEveryMarkerKind() {
+        String id = newId();
+        assertEquals("local sum=10 mutable=7 version=1 random=true uuid=true",
+                newStub(MoreWorkflows.Markers.class, id).run(5));
+        long markers = history(id).stream().filter(e -> e.getEventType() == EventType.EVENT_TYPE_MARKER_RECORDED)
+                .count();
+        assertTrue(markers >= 8, "markers: " + markers);
+    }
+
+    // More events than one history page: fetching, replaying and (without a cache) every workflow task page through.
+    @Test
+    void pagesLongHistories() {
+        String id = newId();
+        int n = 1200;
+        assertEquals("local sum=" + (n * (n - 1) / 2) + " mutable=7 version=1 random=true uuid=true",
+                newStub(MoreWorkflows.Markers.class, id).run(n));
+        assertTrue(history(id).size() > n, "events: " + history(id).size());
+    }
+
+    @Test
+    void cancelsAwaitsAndRacesTimers() throws InterruptedException {
+        String id = newId();
+        MoreWorkflows.Timers stub = newStub(MoreWorkflows.Timers.class, id);
+        WorkflowExecution run = WorkflowClient.start(stub::run);
+        Thread.sleep(1500);
+        stub.poke();
+        assertEquals("cancelled=true timedOut=true signalled=true fastFirst=true",
+                sdk.client.newUntypedWorkflowStub(run.getWorkflowId()).getResult(String.class));
+        assertTrue(history(id).stream().anyMatch(e -> e.getEventType() == EventType.EVENT_TYPE_TIMER_CANCELED));
+    }
+
+    @Test
+    void cancelsRunningActivityAndWaitsForIt() {
+        String id = newId();
+        assertEquals("cancelled", newStub(MoreWorkflows.CancelActivity.class, id).run());
+        List<EventType> types = history(id).stream().map(HistoryEvent::getEventType).toList();
+        assertTrue(types.contains(EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED), types::toString);
+        assertTrue(types.contains(EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED), types::toString);
+    }
+
+    @Test
+    void retriesActivityAfterHeartbeatTimeout() throws InterruptedException {
+        String id = newId();
+        MoreWorkflows.HeartbeatTimeout stub = newStub(MoreWorkflows.HeartbeatTimeout.class, id);
+        WorkflowClient.start(stub::run);
+        int pending = 0;
+        for (int i = 0; i < 50 && pending == 0; i++) {
+            Thread.sleep(100);
+            pending = sdk.stubs.blockingStub().describeWorkflowExecution(DescribeWorkflowExecutionRequest.newBuilder()
+                    .setNamespace("default").setExecution(WorkflowExecution.newBuilder().setWorkflowId(id))
+                    .build()).getPendingActivitiesCount();
+        }
+        assertEquals(1, pending);
+        assertEquals("attempt 2", sdk.client.newUntypedWorkflowStub(id).getResult(String.class));
+    }
+
+    @Test
+    void timesOutActivityNobodyPolls() {
+        String id = newId();
+        assertEquals("timeout TIMEOUT_TYPE_SCHEDULE_TO_START",
+                newStub(MoreWorkflows.ScheduleToStart.class, id).run("unserved-" + UUID.randomUUID()));
+    }
+
+    @Test
+    void retriesFailedWorkflowAsNewRun() {
+        String id = newId();
+        MoreWorkflows.Retried stub = sdk.client.newWorkflowStub(MoreWorkflows.Retried.class,
+                WorkflowOptions.newBuilder().setTaskQueue(taskQueue).setWorkflowId(id)
+                        .setRetryOptions(io.temporal.common.RetryOptions.newBuilder()
+                                .setInitialInterval(java.time.Duration.ofMillis(100)).setMaximumAttempts(3).build())
+                        .build());
+        WorkflowExecution first = WorkflowClient.start(stub::run);
+        // The started run fails and names its retry; waiting on the workflow (no run id) gets the last attempt.
+        WorkflowFailedException failed = org.junit.jupiter.api.Assertions.assertThrows(WorkflowFailedException.class,
+                () -> sdk.client.newUntypedWorkflowStub(id, java.util.Optional.of(first.getRunId()),
+                        java.util.Optional.empty()).getResult(String.class));
+        assertEquals(io.temporal.api.enums.v1.RetryState.RETRY_STATE_IN_PROGRESS, failed.getRetryState());
+        assertEquals("attempt 2", sdk.client.newUntypedWorkflowStub(id).getResult(String.class));
+        assertEquals(WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_FAILED, describeRun(id, first.getRunId())
+                .getStatus());
+    }
+
+    @Test
+    void propagatesChildFailureToParent() {
+        assertEquals("child failed: boom", newStub(MoreWorkflows.ChildFailure.class, newId()).run());
+    }
+
+    @Test
+    void cancelsChildFromParent() {
+        assertEquals("child cancelled", newStub(MoreWorkflows.ChildCancel.class, newId()).run());
+    }
+
+    // A signal accepted while the workflow task that completes the workflow runs must still reach the workflow.
+    @Test
+    void neverLosesSignalsThatRaceCompletion() {
+        for (int round = 0; round < 10; round++) {
+            String id = newId();
+            MoreWorkflows.Collector stub = newStub(MoreWorkflows.Collector.class, id);
+            WorkflowClient.start(stub::run);
+            List<String> accepted = new java.util.ArrayList<>();
+            for (String value : List.of("a", "b", "c")) {
+                try {
+                    stub.add(value);
+                    accepted.add(value);
+                } catch (RuntimeException e) {
+                    // The workflow had already closed: a refused signal is not a lost one.
+                }
+            }
+            List<?> seen = sdk.client.newUntypedWorkflowStub(id).getResult(List.class);
+            assertTrue(seen.containsAll(accepted), "round " + round + ": accepted " + accepted + ", seen " + seen);
+        }
+    }
+
+    // Every accepted signal is recorded exactly once in the chain of runs. (Whether the workflow code counts it is the
+    // SDK's business: a signal handled in the same task after the code decided to continue as new is lost to it,
+    // which is why Temporal workflows drain signals before continuing as new.)
+    @Test
+    void keepsSignalsAcrossContinueAsNew() throws InterruptedException {
+        String id = newId();
+        MoreWorkflows.Counter stub = newStub(MoreWorkflows.Counter.class, id);
+        WorkflowClient.start(stub::run, 0, 3, 1_000);
+        for (int i = 0; i < 20; i++) {
+            sdk.client.newUntypedWorkflowStub(id).signal("add", 1);
+        }
+        // Signals are recorded when accepted; the runs continue as new as their workflow tasks complete.
+        long recorded = 0;
+        int continued = 0;
+        int runCount = 0;
+        for (int wait = 0; wait < 50; wait++) {
+            recorded = 0;
+            continued = 0;
+            var runs = sdk.stubs.blockingStub().listWorkflowExecutions(
+                    io.temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest.newBuilder()
+                            .setNamespace("default").setQuery("WorkflowId = '" + id + "'").setPageSize(100).build())
+                    .getExecutionsList();
+            runCount = runs.size();
+            for (var info : runs) {
+                recorded += sdk.client.fetchHistory(id, info.getExecution().getRunId()).getEvents().stream()
+                        .filter(ev -> ev.getEventType() == EventType.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED).count();
+                if (info.getStatus() == WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW) {
+                    continued++;
+                }
+            }
+            if (continued >= 1 && recorded == 20) {
+                break;
+            }
+            Thread.sleep(200);
+        }
+        assertEquals(20, recorded);
+        assertTrue(continued >= 1, "runs: " + runCount);
+        assertEquals(runCount - 1, continued);
+        WorkflowStub.fromTyped(stub).terminate("done");
+    }
+
+    @Test
+    void runsCleanupWhenCancelled() throws InterruptedException {
+        String id = newId();
+        MoreWorkflows.CleanupOnCancel stub = newStub(MoreWorkflows.CleanupOnCancel.class, id);
+        WorkflowClient.start(stub::run);
+        Thread.sleep(500);
+        WorkflowStub.fromTyped(stub).cancel();
+        WorkflowFailedException failed = org.junit.jupiter.api.Assertions.assertThrows(WorkflowFailedException.class,
+                () -> sdk.client.newUntypedWorkflowStub(id).getResult(String.class));
+        assertTrue(failed.getCause() instanceof io.temporal.failure.CanceledFailure, failed::toString);
+        assertEquals(WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_CANCELED, describe(id).getStatus());
+        assertTrue(history(id).stream().anyMatch(e -> e.getEventType() == EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED));
+    }
+
+    @Test
+    void carriesLargePayloads() {
+        String big = "x".repeat(1_500_000);
+        assertEquals(big.length(), newStub(MoreWorkflows.Echo.class, newId()).run(big).length());
+    }
+
+    @Test
+    void upsertsMemo() throws InterruptedException {
+        String id = newId();
+        MoreWorkflows.MemoWorkflow stub = newStub(MoreWorkflows.MemoWorkflow.class, id);
+        WorkflowClient.start(stub::run);
+        boolean updated = false;
+        for (int i = 0; i < 50 && !updated; i++) {
+            Thread.sleep(100);
+            updated = describeInfo(id).getMemo().getFieldsMap().containsKey("stage");
+        }
+        assertTrue(updated, "memo was not updated");
+        stub.finish();
+        assertEquals("done", sdk.client.newUntypedWorkflowStub(id).getResult(String.class));
+    }
+
+    @Test
+    void rejectsUnknownQueriesAndUpdatesOnClosedWorkflows() {
+        String id = newId();
+        InteractionWorkflows.Approval stub = newStub(InteractionWorkflows.Approval.class, id);
+        WorkflowClient.start(stub::collect);
+        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                () -> sdk.client.newUntypedWorkflowStub(id).query("noSuchQuery", String.class));
+        stub.approve("done");
+        WorkflowStub.fromTyped(stub).getResult(List.class);
+        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, () -> stub.approveAndCount("late"));
+    }
+
+    // Cron is not supported; a cron start must fail instead of running once.
+    @Test
+    void rejectsCronStart() {
+        TestWorkflows.Greeter stub = sdk.client.newWorkflowStub(TestWorkflows.Greeter.class, WorkflowOptions
+                .newBuilder().setTaskQueue(taskQueue).setWorkflowId(newId()).setCronSchedule("* * * * *").build());
+        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, () -> WorkflowClient.start(stub::greet,
+                "cron"));
     }
 
     protected io.temporal.api.workflow.v1.WorkflowExecutionInfo describeRun(String workflowId, String runId) {

@@ -38,12 +38,12 @@ public final class EmbeddedEngines {
     private EmbeddedEngines() {
     }
 
-    // Starts the engine once per JVM and returns a new in-process channel to it. Config keys: database (sqlite or
-    // postgres), path (SQLite file), url, user, password, poolSize, namespace, engineId, owner (the integration; another one is
-    // refused on the same namespace), retentionDays (closed runs
-    // are deleted after this many days, 0 keeps them), and ephemeral=true for a
-    // throwaway SQLite file (workflow's deprecated IN_MEMORY mode: nothing survives a restart). replayCheck, when
-    // given, enables the safe upgrade of pinned runs: (workflowType, history) -> null if it replays, else why not.
+    // Starts the engine once per JVM and returns a new in-process channel to it. Config keys: database (sqlite,
+    // postgres, mysql, oracle or mssql; all but sqlite need their JDBC driver), path (SQLite file), url, user, password,
+    // poolSize, namespace, engineId, owner (the integration; another one is refused on the same namespace),
+    // retentionDays (closed runs are deleted after this many days, 0 keeps them), and ephemeral=true for a throwaway
+    // SQLite file (workflow's deprecated IN_MEMORY mode: nothing survives a restart). replayCheck, when given,
+    // enables the safe upgrade of pinned runs: (workflowType, history) -> null if it replays, else why not.
     public static synchronized ManagedChannel channel(Map<String, String> config,
                                                       BiFunction<String, History, String> replayCheck) {
         if (engine == null) {
@@ -88,16 +88,23 @@ public final class EmbeddedEngines {
         }
         switch (database) {
             case "sqlite" -> builder.sqlite(config.getOrDefault("path", "workflow.db"));
-            case "postgres" -> {
+            case "postgres", "mysql", "oracle", "mssql" -> {
                 String url = config.getOrDefault("url", "");
                 if (url.isEmpty()) {
-                    throw new IllegalArgumentException("embedded database 'postgres' needs a 'url'");
+                    throw new IllegalArgumentException("embedded database '" + database + "' needs a 'url'");
                 }
-                builder.postgres(url, config.get("user"), config.get("password"))
-                        .poolSize(Integer.parseInt(config.getOrDefault("poolSize", "16")));
+                String user = config.get("user");
+                String password = config.get("password");
+                switch (database) {
+                    case "mysql" -> builder.mysql(url, user, password);
+                    case "oracle" -> builder.oracle(url, user, password);
+                    case "mssql" -> builder.mssql(url, user, password);
+                    default -> builder.postgres(url, user, password);
+                }
+                builder.poolSize(Integer.parseInt(config.getOrDefault("poolSize", "16")));
             }
-            default -> throw new IllegalArgumentException("embedded database must be 'sqlite' or 'postgres', not '"
-                    + database + "'");
+            default -> throw new IllegalArgumentException("embedded database must be 'sqlite', 'postgres', 'mysql',"
+                    + " 'oracle' or 'mssql', not '" + database + "'");
         }
         if (replayCheck != null) {
             builder.replayVerifier((deployment, buildId, workflowId, workflowType, history) ->

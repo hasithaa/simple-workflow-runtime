@@ -53,13 +53,17 @@ public final class Namespaces {
                 claim(tx, id, name, owner);
             }
             // The latest configured retention wins, so changing it applies to runs that already closed too.
-            String sql = "INSERT INTO wf_namespaces (id, name, retention_ms, created_ms) VALUES (?, ?, ?, ?)"
-                    + " ON CONFLICT (id) DO UPDATE SET retention_ms = excluded.retention_ms";
-            try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
+            String insert = "INSERT INTO wf_namespaces (id, name, retention_ms, created_ms) VALUES (?, ?, ?, ?)";
+            tx.insertIgnore(insert, ps -> {
                 ps.setString(1, id);
                 ps.setString(2, name);
                 ps.setLong(3, retentionMs);
                 ps.setLong(4, System.currentTimeMillis());
+            });
+            try (PreparedStatement ps = tx.connection().prepareStatement(
+                    "UPDATE wf_namespaces SET retention_ms = ? WHERE id = ?")) {
+                ps.setLong(1, retentionMs);
+                ps.setString(2, id);
                 ps.executeUpdate();
             }
             return null;
@@ -69,14 +73,11 @@ public final class Namespaces {
     }
 
     private static void claim(Tx tx, String id, String name, String owner) throws SQLException {
-        try (PreparedStatement ps = tx.connection().prepareStatement(
-                "INSERT INTO wf_namespace_owners (namespace_id, owner, claimed_ms) VALUES (?, ?, ?)"
-                        + " ON CONFLICT (namespace_id) DO NOTHING")) {
+        tx.insertIgnore("INSERT INTO wf_namespace_owners (namespace_id, owner, claimed_ms) VALUES (?, ?, ?)", ps -> {
             ps.setString(1, id);
             ps.setString(2, owner);
             ps.setLong(3, System.currentTimeMillis());
-            ps.executeUpdate();
-        }
+        });
         try (PreparedStatement ps = tx.connection().prepareStatement(
                 "SELECT owner FROM wf_namespace_owners WHERE namespace_id = ?")) {
             ps.setString(1, id);

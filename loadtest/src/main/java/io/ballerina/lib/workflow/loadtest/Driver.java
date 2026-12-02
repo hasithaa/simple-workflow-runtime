@@ -83,12 +83,15 @@ final class Driver {
 
         Pod(String engineId) {
             Engine.Builder builder = Engine.builder().engineId(engineId);
-            if (plan.database.type.equals("postgres")) {
-                builder.postgres(plan.database.url, plan.database.user, plan.database.password)
-                        .poolSize(Math.max(16, plan.workers.workflowPollers + plan.workers.activityPollers + 8));
-            } else {
-                builder.sqlite(sqlitePath().toString());
+            Plan.Database db = plan.database;
+            switch (db.type) {
+                case "postgres" -> builder.postgres(db.url, db.user, db.password);
+                case "mysql" -> builder.mysql(db.url, db.user, db.password);
+                case "oracle" -> builder.oracle(db.url, db.user, db.password);
+                case "mssql" -> builder.mssql(db.url, db.user, db.password);
+                default -> builder.sqlite(sqlitePath().toString());
             }
+            builder.poolSize(Math.max(16, plan.workers.workflowPollers + plan.workers.activityPollers + 8));
             this.engine = builder.build().start();
             this.channel = engine.newChannel();
             this.stubs = WorkflowServiceStubs.newServiceStubs(WorkflowServiceStubsOptions.newBuilder()
@@ -392,15 +395,20 @@ final class Driver {
         try (Connection conn = DriverManager.getConnection(plan.database.url, plan.database.user,
                 plan.database.password);
              Statement st = conn.createStatement()) {
-            List<String> tables = new ArrayList<>();
-            try (ResultSet rs = st.executeQuery("SELECT table_name FROM information_schema.tables"
-                    + " WHERE table_schema = current_schema() AND table_name LIKE 'wf\\_%'")) {
-                while (rs.next()) {
-                    tables.add(rs.getString(1));
+            // Catalogs that ignore case return the same table for both patterns.
+            java.util.Set<String> tables = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            // The escape for "_" differs per driver (Oracle's is "/").
+            String esc = conn.getMetaData().getSearchStringEscape();
+            for (String pattern : new String[]{"wf" + esc + "_%", "WF" + esc + "_%"}) {
+                try (ResultSet rs = conn.getMetaData().getTables(conn.getCatalog(), conn.getSchema(), pattern,
+                        new String[]{"TABLE"})) {
+                    while (rs.next()) {
+                        tables.add(rs.getString("TABLE_NAME"));
+                    }
                 }
             }
             for (String table : tables) {
-                st.execute("DROP TABLE IF EXISTS " + table + " CASCADE");
+                st.execute("DROP TABLE " + table);
             }
         }
     }

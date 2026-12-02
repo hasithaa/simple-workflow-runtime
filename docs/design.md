@@ -233,23 +233,30 @@ with keyset paging. Anything else is `INVALID_ARGUMENT`.
 
 ## 12. Databases
 
-The first release supports **Postgres** and **SQLite** only.
+**Postgres**, **MySQL** (8.0 or later), **Oracle** (19c or later; tested on 23ai Free) and **SQLite**. The same
+engine scenarios, versioning scenarios and chaos load plans run on all four.
 
-| | Postgres | SQLite |
-|---|---|---|
-| Pods | many (clustered) | one (single process per database file) |
-| Task claim | `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED LIMIT n) RETURNING` | the same statement without `FOR UPDATE SKIP LOCKED`; the database write lock serializes it |
-| Execution CAS | `db_version` | `db_version` (same code) |
-| Cross-pod wake-up | `LISTEN/NOTIFY` | not needed |
-| Clock | `now()` in SQL | engine clock (one process) |
-| Use | production, scale within one database | single-pod production, development, tests |
+| | Postgres | MySQL | Oracle | SQLite |
+|---|---|---|---|---|
+| Pods | many | many | many | one (single process per file) |
+| Task and timer claim | `FOR UPDATE SKIP LOCKED` with `LIMIT`; timers leased by `UPDATE … RETURNING` | `FOR UPDATE SKIP LOCKED` with `LIMIT`; timers selected, then leased | `FOR UPDATE SKIP LOCKED`, rows capped by the statement's max rows (Oracle forbids a row limit with `FOR UPDATE`) | the database write lock serializes claims |
+| Insert if absent | `ON CONFLICT DO NOTHING` | plain insert, duplicate-key error skipped (the transaction survives it) | as MySQL | `ON CONFLICT DO NOTHING` |
+| Generated ids | `RETURNING id` | generated keys | generated keys (identity columns) | `RETURNING id` |
+| Cross-pod wake-up | `LISTEN/NOTIFY` | `wf_signals` rows, polled every 100 ms | as MySQL | not needed |
+| Schema creation | one transaction under an advisory lock | DDL commits per statement: each object is created only if the catalog lacks it, and a racing "already exists" is skipped | as MySQL (also avoids Oracle's table lock for `CREATE INDEX` on an existing index while engines write) | one transaction |
+| Isolation | read committed | read committed (repeatable read would serve stale snapshots and gap-lock task claims) | read committed | serializable (one writer) |
+
+Every due time is compared on the database clock, so the database server's clock must be kept in sync smoothly
+(slewed, not stepped): a clock stepped forward fires pending timers early, one stepped back delays them. Observed on a
+laptop VM whose clock was stepped by about five minutes in the middle of a load run.
 
 The engine refuses to start on SQLite if the file is already locked by another live engine (a lock row with a
 heartbeat), so two pods can't share one file by mistake. Over a network filesystem, SQLite's file locks are not
-reliable; the docs must say that clustering means Postgres.
+reliable; clustering means Postgres, MySQL or Oracle.
 
-The store has one SQL dialect interface with these two implementations. MySQL 8, MSSQL and Oracle can be added later
-behind the same interface.
+`Dialect` holds the differences and `Tx` the helpers that hide them (`insertIgnore`, `insertReturningId`,
+`lockedLimit`); the four schema files stay in step. The JDBC drivers for MySQL and Oracle are not dependencies of the
+engine: an integration that uses those databases brings its driver (the standalone server's distribution carries both).
 
 ## 13. Packaging
 

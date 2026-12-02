@@ -1,14 +1,14 @@
 # Agent guide: simple-workflow-runtime
 
 An embedded, Temporal API compatible workflow engine for one integration (several pods, two versions during a
-rollout) on Postgres or SQLite. Design: [docs/design.md](docs/design.md).
+rollout) on Postgres, MySQL, Oracle or SQLite. Design: [docs/design.md](docs/design.md).
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `engine/` | The engine: `Engine` (entry point), `core/` (history, commands, matching, timers, visibility, reset, versioning), `frontend/` (gRPC services), `store/` (JDBC, dialects, notifications) |
-| `engine/src/main/resources/.../schema/` | `postgres.sql` and `sqlite.sql`; keep them in step |
+| `engine/src/main/resources/.../schema/` | `postgres.sql`, `mysql.sql`, `oracle.sql` and `sqlite.sql`; keep them in step |
 | `loadtest/` | Load driver and database verifier (M5): templates, seeded model, ledger, verifier, plans in `loadtest/plans/` |
 | `ballerina/` | The `ballerina/workflow.runtime` package: the engine jar and its JDBC drivers for `ballerina/workflow`'s `EMBEDDED` mode (`bal pack` after `./gradlew :engine:jar`) |
 | `ballerina-tests/` | Ballerina integrations run in `EMBEDDED` mode: a smoke run and a rolling update (`run-smoke.sh`, needs a `ballerina/workflow` bala with `EMBEDDED` mode) |
@@ -19,7 +19,7 @@ rollout) on Postgres or SQLite. Design: [docs/design.md](docs/design.md).
 | Command | What |
 |---|---|
 | `./gradlew build` | Compile and run the SQLite tests |
-| `SWR_PG_URL=jdbc:postgresql://localhost:25432/swr ./gradlew test` | Also the Postgres tests (README shows the container) |
+| `SWR_PG_URL=… SWR_MYSQL_URL=… SWR_ORACLE_URL=… ./gradlew test` | Also the Postgres, MySQL and Oracle tests (README shows the containers and URLs) |
 | `./gradlew :engine:benchmark -Pargs="postgres 1000 3 2"` | Throughput (database, workflows, activities each, engines) |
 | `./gradlew :loadtest:run --args="run plans/sqlite-smoke.yaml"` | Run a load plan and verify every run from the database |
 | `./gradlew :engine:installDist` then `engine/build/install/engine/bin/engine --port 7233 --sqlite wf.db` | The engine as a standalone server (for Temporal tools and Temporal-based test suites) |
@@ -38,7 +38,8 @@ rollout) on Postgres or SQLite. Design: [docs/design.md](docs/design.md).
    new timer kinds take the next number and raise `MAX_KNOWN_TIMER_KIND`.
 4. **Temporal semantics first.** When behavior is unclear, the Temporal Java SDK test server
    (`io.temporal:temporal-test-server` sources) is the reference.
-5. **Tests drive the real SDK.** Add SQLite and Postgres coverage through `EngineScenarios` or `VersioningScenarios`;
+5. **Tests drive the real SDK.** Add coverage through `EngineScenarios` (every database), `ClusterScenarios` (Postgres,
+   MySQL, Oracle) or `VersioningScenarios`; SQL that differs per database goes through `Dialect` and `Tx` helpers;
    an engine change also runs `plans/sqlite-smoke.yaml`, which must verify clean.
 6. **Comments** are one line (two at most), `//` only, and say why, not what. Commit, PR and issue titles start with
    a verb; no Co-Authored-By trailer.
