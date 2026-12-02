@@ -149,6 +149,35 @@ abstract class ClusterScenarios extends EngineScenarios {
         }
     }
 
+    // A worker dies while its sticky task waits; the task moves to the normal queue and leaves no row behind.
+    @Test
+    void leavesNoTaskOnDeadStickyQueue() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(workflowCache(), "sticky queues need a workflow cache");
+        String id = newId();
+        InteractionWorkflows.Sleeper stub = newStub(InteractionWorkflows.Sleeper.class, id);
+        io.temporal.client.WorkflowClient.start(stub::sleep, 3_000L);
+        long deadline = System.currentTimeMillis() + 20_000;
+        while (history(id).stream().noneMatch(e -> e.getEventType()
+                == io.temporal.api.enums.v1.EventType.EVENT_TYPE_TIMER_STARTED)) {
+            assertTrue(System.currentTimeMillis() < deadline, "the workflow did not start its timer");
+            Thread.sleep(50);
+        }
+        sdk.killWorker();
+        // The timer fires while no worker polls the sticky queue; the sticky timeout then moves the task.
+        Thread.sleep(4_000);
+        sdk.worker(taskQueue, EngineScenarios::registerAll);
+        assertEquals("slept", io.temporal.client.WorkflowStub.fromTyped(stub).getResult(30, TimeUnit.SECONDS,
+                String.class));
+        try (java.sql.Connection c = connect();
+             java.sql.PreparedStatement ps = c.prepareStatement("SELECT COUNT(*) FROM wf_tasks WHERE workflow_id = ?")) {
+            ps.setString(1, id);
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                assertEquals(0, rs.getInt(1), "task rows left for a completed workflow");
+            }
+        }
+    }
+
     @ActivityInterface
     public interface CrashActivities {
         String work();

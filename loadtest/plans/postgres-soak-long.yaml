@@ -38,7 +38,7 @@ chaos:
     engine: 1
     downFor: 5s
   - at: 60m
-    engine: 0
+    engine: 1
     downFor: 5s
   - at: 90m
     engine: 1

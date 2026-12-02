@@ -248,6 +248,9 @@ final class Ops {
         ms.stickyQueue = null;
         MutableState.WorkflowTaskInfo wt = ms.workflowTask;
         if (wt != null && wt.sticky && wt.startedEventId == 0) {
+            // A dead worker's sticky queue is never polled again, so its row would stay until retention.
+            store.deleteTask(m.tx, ms.namespaceId, wt.taskQueue, ExecutionStore.TASK_WORKFLOW, ms.runId,
+                    wt.scheduledEventId);
             wt.sticky = false;
             wt.taskQueue = ms.taskQueue;
             task(m, ms.taskQueue, ExecutionStore.TASK_WORKFLOW, wt.scheduledEventId, wt.attempt, 0);

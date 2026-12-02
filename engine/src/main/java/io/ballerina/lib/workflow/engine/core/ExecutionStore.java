@@ -471,6 +471,33 @@ final class ExecutionStore {
         return row;
     }
 
+    // Drops a run's task from a queue; a row a poller holds is skipped, since that claim deletes it anyway.
+    void deleteTask(Tx tx, String namespaceId, String taskQueue, int kind, String runId, long scheduledEventId)
+            throws SQLException {
+        String sql = "SELECT id FROM " + tx.dialect().from("wf_tasks", Dialect.Lock.SKIP_LOCKED)
+                + " WHERE namespace_id = ? AND task_queue = ? AND kind = ? AND run_id = ? AND scheduled_event_id = ?"
+                + tx.dialect().lockClause(Dialect.Lock.SKIP_LOCKED);
+        List<Long> ids = new ArrayList<>();
+        try (PreparedStatement ps = tx.connection().prepareStatement(sql)) {
+            ps.setString(1, namespaceId);
+            ps.setString(2, taskQueue);
+            ps.setInt(3, kind);
+            ps.setString(4, runId);
+            ps.setLong(5, scheduledEventId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    ids.add(rs.getLong(1));
+                }
+            }
+        }
+        try (PreparedStatement ps = tx.connection().prepareStatement("DELETE FROM wf_tasks WHERE id = ?")) {
+            for (long id : ids) {
+                ps.setLong(1, id);
+                ps.executeUpdate();
+            }
+        }
+    }
+
     // Runs with a task waiting on a queue; used to move sticky tasks back when a worker shuts down.
     List<String> runsWithTasks(Tx tx, String namespaceId, String taskQueue, int kind) throws SQLException {
         String sql = "SELECT DISTINCT run_id FROM wf_tasks WHERE namespace_id = ? AND task_queue = ? AND kind = ?";
