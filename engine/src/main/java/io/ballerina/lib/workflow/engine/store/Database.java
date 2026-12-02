@@ -98,6 +98,9 @@ public final class Database implements AutoCloseable {
         return dialect;
     }
 
+    // Any constant works; it only has to be the same for every engine version.
+    private static final long SCHEMA_LOCK_KEY = 0x5752_4B46_4C4F_5701L;
+
     public void applySchema() {
         String script;
         try (InputStream in = Database.class.getResourceAsStream(dialect.schemaResource())) {
@@ -110,6 +113,10 @@ public final class Database implements AutoCloseable {
         }
         inTx(tx -> {
             try (Statement st = tx.connection().createStatement()) {
+                if (dialect.clustered()) {
+                    // CREATE ... IF NOT EXISTS races between engines starting together on an empty database.
+                    st.execute("SELECT pg_advisory_xact_lock(" + SCHEMA_LOCK_KEY + ")");
+                }
                 for (String sql : splitStatements(script)) {
                     st.execute(sql);
                 }

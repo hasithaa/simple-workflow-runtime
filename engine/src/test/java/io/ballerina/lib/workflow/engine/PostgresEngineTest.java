@@ -61,6 +61,42 @@ class PostgresEngineTest extends EngineScenarios {
                 .build();
     }
 
+    // Pods of a new deployment start together on an empty database; only one may create the schema at a time.
+    @Test
+    void enginesStartTogetherOnEmptyDatabase() throws Exception {
+        String database = "swr_fresh_" + Long.toHexString(System.nanoTime());
+        String user = System.getenv("SWR_PG_USER");
+        String password = System.getenv("SWR_PG_PASSWORD");
+        try (java.sql.Connection c = java.sql.DriverManager.getConnection(URL, user, password);
+             java.sql.Statement st = c.createStatement()) {
+            st.execute("CREATE DATABASE " + database);
+        }
+        String freshUrl = URL.substring(0, URL.lastIndexOf('/') + 1) + database;
+        int engines = 4;
+        CountDownLatch go = new CountDownLatch(1);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(engines);
+        java.util.List<java.util.concurrent.Future<Engine>> started = new java.util.ArrayList<>();
+        for (int i = 0; i < engines; i++) {
+            String id = "fresh-" + i;
+            started.add(pool.submit(() -> {
+                go.await();
+                return Engine.builder().postgres(freshUrl, user, password).engineId(id).build().start();
+            }));
+        }
+        go.countDown();
+        try {
+            for (java.util.concurrent.Future<Engine> engine : started) {
+                engine.get(60, TimeUnit.SECONDS).close();
+            }
+        } finally {
+            pool.shutdownNow();
+            try (java.sql.Connection c = java.sql.DriverManager.getConnection(URL, user, password);
+                 java.sql.Statement st = c.createStatement()) {
+                st.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)");
+            }
+        }
+    }
+
     // A second engine on the same database with its own worker, as a second pod.
     @Test
     void secondEngineServesWorkflowsStartedOnFirst() {

@@ -1,0 +1,10 @@
+[ballerina.workflow]
+mode = "EMBEDDED"
+namespace = "billing"
+taskQueue = "BILLING"
+
+[ballerina.workflow.embedded]
+database = "postgres"
+url = "jdbc:postgresql://localhost:25432/shared"
+user = "swr"
+password = "swr-test"
