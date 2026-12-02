@@ -45,7 +45,15 @@ public final class EngineCore implements AutoCloseable {
         this.visibility = new Visibility(db, searchAttributes);
         this.versioning = new Versioning(db, store, history, engineId, verifier);
         this.retention = new RetentionSweeper(db, engineId);
-        history.setStickyPolicy(versioning::stickyUsable);
+        if (db.dialect().clustered()) {
+            history.setStickyPolicy(versioning::stickyUsable);
+        } else {
+            // One engine per SQLite file: a sticky queue it has not seen polled belongs to a process that died, so
+            // the next task goes to the normal queue at once instead of after the sticky timeout.
+            Matching polls = matching;
+            history.setStickyPolicy(ms -> versioning.stickyUsable(ms)
+                    && polls.polledSinceStart(ms.namespaceId, ms.stickyQueue));
+        }
     }
 
     public void start() {

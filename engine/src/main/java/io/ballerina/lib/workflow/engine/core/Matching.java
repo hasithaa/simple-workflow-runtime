@@ -37,6 +37,8 @@ public final class Matching {
     private final ExecutionStore store;
     private final HistoryEngine history;
     private final Notifier notifier;
+    // Workflow task queues polled through this engine since it started.
+    private final java.util.Set<String> polledQueues = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     Matching(Database db, ExecutionStore store, HistoryEngine history, Notifier notifier) {
         this.db = db;
@@ -45,12 +47,17 @@ public final class Matching {
         this.notifier = notifier;
     }
 
+    boolean polledSinceStart(String namespaceId, String taskQueue) {
+        return polledQueues.contains(Notifier.queueKey(namespaceId, taskQueue, ExecutionStore.TASK_WORKFLOW));
+    }
+
     // A poll whose caller has gone stops before claiming, so no task is started for a dead connection.
     public PollWorkflowTaskQueueResponse pollWorkflowTask(String namespaceId, String taskQueue, String identity,
                                                           long deadlineMs, BooleanSupplier cancelled,
                                                           Supplier<ExecutionStore.BuildFilter> build)
             throws InterruptedException {
         String key = Notifier.queueKey(namespaceId, taskQueue, ExecutionStore.TASK_WORKFLOW);
+        polledQueues.add(key);
         long wait = MIN_POLL_MS;
         boolean signalled = false;
         while (true) {
