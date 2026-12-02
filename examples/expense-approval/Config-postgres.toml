@@ -1,0 +1,9 @@
+# Several pods on one Postgres database. Give each pod its own port with -Cport=...
+[ballerina.workflow]
+mode = "EMBEDDED"
+
+[ballerina.workflow.embedded]
+database = "postgres"
+url = "jdbc:postgresql://localhost:25432/swr"
+user = "swr"
+password = "swr-test"

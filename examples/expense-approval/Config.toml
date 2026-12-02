@@ -1,0 +1,3 @@
+# Local development: workflows are kept in a SQLite file (workflow.db), so they survive a restart.
+[ballerina.workflow]
+mode = "EMBEDDED"

@@ -94,6 +94,9 @@ WorkflowClient client = WorkflowClient.newInstance(stubs);
 
 The engine creates its tables (`wf_*`) on start unless `manageSchema(false)` is set.
 
+From Ballerina, import `ballerina/workflow.runtime` and set `mode = "EMBEDDED"`; see
+[examples/expense-approval](examples/expense-approval), an HTTP integration with a durable approval workflow.
+
 ## Build and test
 
 Java 21.

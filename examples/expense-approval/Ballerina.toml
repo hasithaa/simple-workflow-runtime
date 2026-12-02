@@ -1,0 +1,21 @@
+[package]
+org = "examples"
+name = "expense_approval"
+version = "0.1.0"
+distribution = "2201.14.0"
+
+[build-options]
+observabilityIncluded = false
+
+# Until both packages are on Ballerina Central they come from a local repository (see README.md).
+[[dependency]]
+org = "ballerina"
+name = "workflow"
+version = "1.0.5"
+repository = "local"
+
+[[dependency]]
+org = "ballerina"
+name = "workflow.runtime"
+version = "0.1.0"
+repository = "local"
