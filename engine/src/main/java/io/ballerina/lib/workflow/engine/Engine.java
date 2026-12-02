@@ -62,6 +62,7 @@ public final class Engine implements AutoCloseable {
     private ExecutorService rpcExecutor;
     private ScheduledExecutorService housekeeping;
     private AutoCloseable listener;
+    private java.nio.channels.FileChannel lockChannel;
 
     private Engine(Builder config) {
         this.config = config;
@@ -204,6 +205,8 @@ public final class Engine implements AutoCloseable {
             housekeeping = null;
             releaseSqliteLock();
         }
+        closeQuietly(lockChannel);
+        lockChannel = null;
         if (db != null) {
             db.close();
             db = null;
@@ -212,13 +215,25 @@ public final class Engine implements AutoCloseable {
 
     // One engine per SQLite file: a lock row with a heartbeat refuses a second live engine.
     private void acquireSqliteLock() {
+        Boolean fileLock = lockSqliteFile();
         db.inTx(tx -> {
             try (PreparedStatement ps = tx.connection().prepareStatement(
                     "SELECT owner, " + tx.dialect().nowMillis() + " - heartbeat_ms FROM wf_engine_lock WHERE id = 1")) {
                 try (ResultSet rs = ps.executeQuery()) {
-                    if (rs.next() && !rs.getString(1).equals(engineId) && rs.getLong(2) < SQLITE_LOCK_STALE_MS) {
-                        throw new IllegalStateException("the SQLite database is in use by engine " + rs.getString(1)
-                                + "; clustering needs Postgres");
+                    boolean liveOwner = rs.next() && !rs.getString(1).equals(engineId)
+                            && rs.getLong(2) < SQLITE_LOCK_STALE_MS;
+                    if (liveOwner && fileLock != Boolean.TRUE) {
+                        throw new IllegalStateException("the SQLite database is in use by engine "
+                                + rs.getString(1) + "; clustering needs a server database");
+                    }
+                    if (fileLock == Boolean.FALSE) {
+                        throw new IllegalStateException("the SQLite database " + config.sqlitePath
+                                + " is in use by another process; clustering needs a server database");
+                    }
+                    if (liveOwner) {
+                        // The file lock is ours, so that engine's process has died: a restart need not wait.
+                        LOG.info("Taking over the SQLite database from engine {}, which stopped without closing",
+                                rs.getString(1));
                     }
                 }
             }
@@ -234,6 +249,42 @@ public final class Engine implements AutoCloseable {
         housekeeping = Executors.newSingleThreadScheduledExecutor(r -> Thread.ofPlatform().daemon()
                 .name("wf-engine-lock-" + engineId).unstarted(r));
         housekeeping.scheduleAtFixedRate(this::heartbeatSqliteLock, 10, 10, TimeUnit.SECONDS);
+    }
+
+    // An OS lock on <file>.lock, freed when the process dies, unlike the heartbeat row.
+    // True when held, false when another engine holds it, null when there is no file to lock.
+    private Boolean lockSqliteFile() {
+        String path = config.sqlitePath;
+        if (path.isEmpty() || path.startsWith(":memory:") || path.startsWith("file:")) {
+            return null;
+        }
+        java.nio.channels.FileChannel channel = null;
+        try {
+            channel = java.nio.channels.FileChannel.open(java.nio.file.Path.of(path + ".lock"),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+            if (channel.tryLock() != null) {
+                lockChannel = channel;
+                return true;
+            }
+        } catch (java.nio.channels.OverlappingFileLockException e) {
+            // Another engine in this JVM holds it.
+        } catch (IOException e) {
+            LOG.warn("Cannot lock {}.lock; relying on the heartbeat row", path, e);
+            closeQuietly(channel);
+            return null;
+        }
+        closeQuietly(channel);
+        return false;
+    }
+
+    private static void closeQuietly(java.nio.channels.FileChannel channel) {
+        if (channel != null) {
+            try {
+                channel.close();
+            } catch (IOException e) {
+                // Closing also drops the lock; nothing else to do.
+            }
+        }
     }
 
     private void heartbeatSqliteLock() {
@@ -264,6 +315,8 @@ public final class Engine implements AutoCloseable {
         } catch (RuntimeException e) {
             LOG.warn("SQLite lock release failed", e);
         }
+        closeQuietly(lockChannel);
+        lockChannel = null;
     }
 
     public static final class Builder {
