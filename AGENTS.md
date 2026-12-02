@@ -1,14 +1,14 @@
 # Agent guide: simple-workflow-runtime
 
 An embedded, Temporal API compatible workflow engine for one integration (several pods, two versions during a
-rollout) on Postgres, MySQL, Oracle or SQLite. Design: [docs/design.md](docs/design.md).
+rollout) on Postgres, MySQL, Oracle, SQL Server or SQLite. Design: [docs/design.md](docs/design.md).
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `engine/` | The engine: `Engine` (entry point), `core/` (history, commands, matching, timers, visibility, reset, versioning), `frontend/` (gRPC services), `store/` (JDBC, dialects, notifications) |
-| `engine/src/main/resources/.../schema/` | `postgres.sql`, `mysql.sql`, `oracle.sql` and `sqlite.sql`; keep them in step |
+| `engine/src/main/resources/.../schema/` | `postgres.sql`, `mysql.sql`, `oracle.sql`, `mssql.sql` and `sqlite.sql`; keep them in step |
 | `loadtest/` | Load driver and database verifier (M5): templates, seeded model, ledger, verifier, plans in `loadtest/plans/` |
 | `ballerina/` | The `ballerina/workflow.runtime` package: the engine jar and its JDBC drivers for `ballerina/workflow`'s `EMBEDDED` mode (`bal pack` after `./gradlew :engine:jar`) |
 | `ballerina-tests/` | Ballerina integrations run in `EMBEDDED` mode: a smoke run and a rolling update (`run-smoke.sh`, needs a `ballerina/workflow` bala with `EMBEDDED` mode) |
@@ -38,8 +38,10 @@ rollout) on Postgres, MySQL, Oracle or SQLite. Design: [docs/design.md](docs/des
    new timer kinds take the next number and raise `MAX_KNOWN_TIMER_KIND`.
 4. **Temporal semantics first.** When behavior is unclear, the Temporal Java SDK test server
    (`io.temporal:temporal-test-server` sources) is the reference.
-5. **Tests drive the real SDK.** Add coverage through `EngineScenarios` (every database), `ClusterScenarios` (Postgres,
-   MySQL, Oracle) or `VersioningScenarios`; SQL that differs per database goes through `Dialect` and `Tx` helpers;
+5. **Tests drive the real SDK.** Add coverage through `EngineScenarios` (every database; its histories are replayed
+   with Temporal's replayer after each test), `ClusterScenarios` (server databases) or `VersioningScenarios`, and a
+   scenario `TemporalParityTest` can compare with Temporal's test server. SQL is written once; what differs per
+   database goes through `Dialect` and `Tx` helpers. Run one database's tests at a time;
    an engine change also runs `plans/sqlite-smoke.yaml`, which must verify clean.
 6. **Comments** are one line (two at most), `//` only, and say why, not what. Commit, PR and issue titles start with
    a verb; no Co-Authored-By trailer.

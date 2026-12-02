@@ -2,7 +2,7 @@
 
 An embedded workflow engine for `ballerina/workflow`. With it, an integration runs its durable workflows without a
 separate workflow server: every pod of the integration runs the engine in-process, and the pods share one database
-(Postgres, MySQL or Oracle for several pods, SQLite for one).
+(Postgres, MySQL, Oracle or SQL Server for several pods, SQLite for one).
 
 ## Use
 
@@ -11,7 +11,7 @@ Import the package for its engine, import the driver of your database, and selec
 ```ballerina
 import ballerina/workflow;
 import ballerina/workflow.runtime as _;
-import ballerinax/postgresql.driver as _;   // or mysql.driver, oracledb.driver; none for SQLite
+import ballerinax/postgresql.driver as _;   // or mysql.driver, oracledb.driver, mssql.driver; none for SQLite
 ```
 
 | Database | `database` | Driver import | Pods |
@@ -20,6 +20,7 @@ import ballerinax/postgresql.driver as _;   // or mysql.driver, oracledb.driver;
 | Postgres | `postgres` | `ballerinax/postgresql.driver` | many |
 | MySQL 8.0+ | `mysql` | `ballerinax/mysql.driver` | many |
 | Oracle 19c+ | `oracle` | `ballerinax/oracledb.driver` | many |
+| SQL Server 2019+ (read committed snapshot on) | `mssql` | `ballerinax/mssql.driver` | many |
 
 A missing driver stops the integration at start with the import to add.
 
@@ -32,7 +33,7 @@ deploymentName = "orders"
 buildId = "1.4.0"
 
 [ballerina.workflow.embedded]
-database = "postgres"            # or "mysql", "oracle", or "sqlite" for one pod with path = "workflow.db"
+database = "postgres"            # or "mysql", "oracle", "mssql", or "sqlite" for one pod (path = "workflow.db")
 url = "jdbc:postgresql://db:5432/workflow"   # jdbc:mysql://db:3306/workflow, jdbc:oracle:thin:@db:1521/FREEPDB1
 user = "workflow"
 password = "..."

@@ -233,8 +233,12 @@ with keyset paging. Anything else is `INVALID_ARGUMENT`.
 
 ## 12. Databases
 
-**Postgres**, **MySQL** (8.0 or later), **Oracle** (19c or later; tested on 23ai Free) and **SQLite**. The same
-engine scenarios, versioning scenarios and chaos load plans run on all four.
+**Postgres**, **MySQL** (8.0.17 or later), **Oracle** (19c or later; tested on 23ai Free), **SQL Server** (2019 or
+later, with `READ_COMMITTED_SNAPSHOT`; tested on Azure SQL Edge) and **SQLite**. The same engine scenarios, versioning
+scenarios and chaos load plans run on all five. SQL Server takes its row locks as table hints
+(`WITH (UPDLOCK, ROWLOCK, READPAST)`) and pages with `OFFSET … FETCH`; otherwise it follows the MySQL column.
+MySQL and SQL Server text columns use binary collations, so ids are case-sensitive as in Temporal; SQL Server still
+ignores trailing spaces in comparisons.
 
 | | Postgres | MySQL | Oracle | SQLite |
 |---|---|---|---|---|
@@ -255,8 +259,10 @@ heartbeat), so two pods can't share one file by mistake. Over a network filesyst
 reliable; clustering means Postgres, MySQL or Oracle.
 
 `Dialect` holds the differences and `Tx` the helpers that hide them (`insertIgnore`, `insertReturningId`,
-`lockedLimit`); the four schema files stay in step. The JDBC drivers for MySQL and Oracle are not dependencies of the
-engine: an integration that uses those databases brings its driver (the standalone server's distribution carries both).
+`lockedLimit`); the five schema files stay in step. `STARTS_WITH` compiles to `LIKE 'prefix%' ESCAPE '!'` everywhere
+(SQLite with case-sensitive `LIKE`). The JDBC drivers for MySQL and Oracle are not dependencies of the
+engine: an integration brings its driver (in Ballerina the `ballerinax/<db>.driver` import; the engine names it when it
+is missing), and the standalone server's distribution carries them.
 
 ## 13. Packaging
 

@@ -8,8 +8,9 @@ integration share one database; there is no separate workflow server to deploy.
 - **The database is the only shared state.** No cluster membership, no pod-to-pod calls. Executions are
   compare-and-swap rows, and tasks and timers are rows claimed with `FOR UPDATE SKIP LOCKED`. A crashed pod's work is
   picked up by the others through Temporal's own timeouts.
-- **Postgres, MySQL, Oracle or SQLite.** Postgres, MySQL 8 or Oracle 19c+ for several pods; SQLite for a single pod,
-  development and tests. MySQL and Oracle need their JDBC driver on the classpath.
+- **Postgres, MySQL, Oracle, SQL Server or SQLite.** Postgres, MySQL 8.0.17+, Oracle 19c+ or SQL Server 2019+ for
+  several pods; SQLite for a single pod, development and tests. Only SQLite's driver is built in; the integration
+  brings the others (`ballerinax/postgresql.driver`, `mysql.driver`, `oracledb.driver`, `mssql.driver`).
 
 Design: [docs/design.md](docs/design.md).
 
@@ -64,7 +65,7 @@ of them, and an integration that needs them runs on Temporal:
 
 | Temporal feature | Here |
 |---|---|
-| Schedules and cron workflows | Not supported (workflows can still loop on timers) |
+| Schedules and cron workflows | Not supported; a cron start is refused (workflows can still loop on timers) |
 | Nexus (cross-namespace operations) | Not supported |
 | Batch operations (bulk signal, cancel, terminate, reset) | Not supported |
 | Multi-cluster replication | Not supported; one database, with its own backup and failover |
@@ -110,12 +111,30 @@ docker run -d --name swr-mysql -e MYSQL_ROOT_PASSWORD=swr-test -e MYSQL_DATABASE
   -e MYSQL_PASSWORD=swr-test -p 127.0.0.1:23306:3306 mysql:8.4
 docker run -d --name swr-oracle -e ORACLE_PASSWORD=swr-admin -e APP_USER=swr -e APP_USER_PASSWORD=swr-test \
   -p 127.0.0.1:21521:1521 gvenzl/oracle-free:23-slim-faststart
+# SQL Server engine on ARM; create database swr with READ_COMMITTED_SNAPSHOT ON and a login swr
+docker run -d --name swr-mssql -e ACCEPT_EULA=1 -e MSSQL_SA_PASSWORD='Swr-test-2026!' -p 21434:1433 \
+  mcr.microsoft.com/azure-sql-edge:latest
 SWR_PG_URL=jdbc:postgresql://localhost:25432/swr \
 SWR_MYSQL_URL=jdbc:mysql://localhost:23306/swr \
-SWR_ORACLE_URL=jdbc:oracle:thin:@localhost:21521/FREEPDB1 ./gradlew test
+SWR_ORACLE_URL=jdbc:oracle:thin:@localhost:21521/FREEPDB1 \
+SWR_MSSQL_URL='jdbc:sqlserver://localhost:21434;databaseName=swr;encrypt=false' SWR_MSSQL_PASSWORD='Swr-test-2026!' \
+./gradlew test
 ```
 
-Chaos load plans for each database: `plans/postgres-chaos.yaml`, `plans/mysql-chaos.yaml`, `plans/oracle-chaos.yaml`.
+On a small machine, run one database at a time (`--tests '*Mysql*'` and so on) and stop the containers not in use.
+
+What the tests check, on every database:
+
+- 41 scenarios through the real Temporal Java SDK, and the same scenarios again with workers that have no workflow
+  cache (every workflow task replays the whole history)
+- after every scenario, each history the engine wrote is replayed with Temporal's `WorkflowReplayer` against the same
+  workflow code
+- `TemporalParityTest` runs scenarios on the engine and on Temporal's own test server and compares what both recorded
+- chaos load plans (crashed engines, reordered, duplicate, late and partial events) verified from the database
+
+Chaos load plans for each database: `plans/postgres-chaos.yaml`, `plans/mysql-chaos.yaml`, `plans/oracle-chaos.yaml`,
+`plans/mssql-chaos.yaml`. Ballerina integrations as two pods on each database, through the driver packages:
+`ballerina-tests/run-databases.sh`.
 
 `SWR_TEST_LOGS=1` prints test output; `SWR_LOG_LEVEL=debug` raises the log level.
 

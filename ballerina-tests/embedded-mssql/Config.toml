@@ -1,0 +1,8 @@
+[ballerina.workflow]
+mode = "EMBEDDED"
+
+[ballerina.workflow.embedded]
+database = "mssql"
+url = "jdbc:sqlserver://192.168.64.6:21434;databaseName=swr;encrypt=false"
+user = "swr"
+password = "Swr-test-2026!"
