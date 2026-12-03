@@ -60,6 +60,7 @@ final class Capacity {
 
     private final Plan plan;
     private final Driver driver;
+    private final java.util.Set<Integer> decided = new java.util.HashSet<>();
 
     Capacity(Plan plan, Driver driver) {
         this.plan = plan;
@@ -234,10 +235,10 @@ final class Capacity {
     private String decide(WorkflowClient client, int count, int n, int concurrency, long seed) throws Exception {
         Random rnd = new Random(plan.seed * 31 + seed);
         List<String> ids = new ArrayList<>();
-        java.util.Set<Integer> picked = new java.util.HashSet<>();
-        while (ids.size() < Math.min(n, count)) {
+        while (ids.size() < Math.min(n, count - decided.size())) {
             int i = rnd.nextInt(count);
-            if (picked.add(i)) {
+            // A decided workflow has finished, and a second decision would find it closed.
+            if (decided.add(i)) {
                 ids.add("wait-" + i);
             }
         }

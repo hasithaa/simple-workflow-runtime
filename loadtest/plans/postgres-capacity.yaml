@@ -2,7 +2,7 @@
 seed: 41
 database:
   type: postgres
-  url: jdbc:postgresql://localhost:25432/swr
+  url: jdbc:postgresql://localhost:25432/capacity
   user: swr
   password: swr-test
 engines: 2
