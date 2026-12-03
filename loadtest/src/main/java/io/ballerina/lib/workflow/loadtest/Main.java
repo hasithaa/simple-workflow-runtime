@@ -30,6 +30,10 @@ public final class Main {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length >= 2 && (args[0].equals("waiting") || args[0].equals("payloads"))) {
+            capacity(args);
+            return;
+        }
         if (args.length < 2 || !(args[0].equals("run") || args[0].equals("verify"))) {
             System.err.println("usage: loadtest run <plan.yaml> | verify <plan.yaml> [--ledger <file>]");
             System.exit(2);
@@ -52,6 +56,27 @@ public final class Main {
         System.out.print(report.render(50));
         System.out.println("ledger: " + ledgerPath);
         System.exit(report.ok() ? 0 : 1);
+    }
+
+    // waiting <plan.yaml> [--count n] [--probes n] [--decisions n]
+    // payloads <plan.yaml> [--sizes 1,5,25,50,100] [--paths input,activity,signal,result]
+    private static void capacity(String[] args) throws Exception {
+        Plan plan = Plan.load(Path.of(args[1]).toAbsolutePath());
+        Capacity capacity = new Capacity(plan, new Driver(plan, Path.of("").toAbsolutePath()));
+        java.util.Map<String, String> opts = new java.util.HashMap<>();
+        for (int i = 2; i + 1 < args.length; i += 2) {
+            opts.put(args[i], args[i + 1]);
+        }
+        if (args[0].equals("waiting")) {
+            capacity.waiting(Integer.parseInt(opts.getOrDefault("--count", "100000")),
+                    Integer.parseInt(opts.getOrDefault("--probes", "500")),
+                    Integer.parseInt(opts.getOrDefault("--decisions", "500")));
+        } else {
+            capacity.payloads(java.util.Arrays.stream(opts.getOrDefault("--sizes", "1,5,25,50,100").split(","))
+                            .mapToInt(Integer::parseInt).toArray(),
+                    opts.getOrDefault("--paths", "input,activity,signal,result").split(","));
+        }
+        System.exit(0);
     }
 
     static Verifier.Report verify(Plan plan, Driver driver, List<Ledger.Instance> ledger) {

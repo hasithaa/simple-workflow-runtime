@@ -1,0 +1,8 @@
+# Capacity checks: `loadtest waiting` (many waiting workflows) and `loadtest payloads` (payload sizes).
+seed: 41
+database:
+  type: postgres
+  url: jdbc:postgresql://localhost:25432/swr
+  user: swr
+  password: swr-test
+engines: 2

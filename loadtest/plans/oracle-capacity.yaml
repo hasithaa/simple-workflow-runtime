@@ -1,0 +1,8 @@
+# Capacity checks: `loadtest waiting` (many waiting workflows) and `loadtest payloads` (payload sizes).
+seed: 41
+database:
+  type: oracle
+  url: jdbc:oracle:thin:@localhost:21521/FREEPDB1
+  user: swr
+  password: swr-test
+engines: 2

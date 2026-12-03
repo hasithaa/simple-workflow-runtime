@@ -1,0 +1,8 @@
+# Capacity checks: `loadtest waiting` (many waiting workflows) and `loadtest payloads` (payload sizes).
+seed: 41
+database:
+  type: mssql
+  url: jdbc:sqlserver://192.168.64.6:21434;databaseName=swr;encrypt=false
+  user: swr
+  password: Swr-test-2026!
+engines: 2

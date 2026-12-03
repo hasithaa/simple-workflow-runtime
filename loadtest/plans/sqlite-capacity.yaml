@@ -1,0 +1,6 @@
+# Capacity checks: `loadtest waiting` (many waiting workflows) and `loadtest payloads` (payload sizes).
+seed: 41
+database:
+  type: sqlite
+  path: build/capacity.db
+engines: 1

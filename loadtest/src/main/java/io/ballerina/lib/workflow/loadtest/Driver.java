@@ -105,7 +105,8 @@ final class Driver {
                     .setMaxConcurrentActivityTaskPollers(plan.workers.activityPollers)
                     .build());
             worker.registerWorkflowImplementationTypes(Templates.workflowTypes());
-            worker.registerActivitiesImplementations(new Templates.OpsImpl());
+            worker.registerWorkflowImplementationTypes(Capacity.workflowTypes());
+            worker.registerActivitiesImplementations(new Templates.OpsImpl(), new Capacity.BlobsImpl());
             factory.start();
         }
 
@@ -440,6 +441,12 @@ final class Driver {
     }
 
     // ---------------------------------------------------------------- database
+
+    void resetDatabaseIfAsked() throws IOException, SQLException {
+        if (plan.database.reset) {
+            resetDatabase();
+        }
+    }
 
     private void resetDatabase() throws IOException, SQLException {
         if (plan.database.type.equals("sqlite")) {

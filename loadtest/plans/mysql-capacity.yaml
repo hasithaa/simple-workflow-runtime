@@ -1,0 +1,8 @@
+# Capacity checks: `loadtest waiting` (many waiting workflows) and `loadtest payloads` (payload sizes).
+seed: 41
+database:
+  type: mysql
+  url: jdbc:mysql://localhost:23306/swr
+  user: swr
+  password: swr-test
+engines: 2
