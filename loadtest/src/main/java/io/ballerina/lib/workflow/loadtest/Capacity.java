@@ -243,18 +243,20 @@ final class Capacity {
             }
         }
         List<Long> took = Collections.synchronizedList(new ArrayList<>());
+        List<Long> signalled = Collections.synchronizedList(new ArrayList<>());
         long t0 = System.currentTimeMillis();
         parallel(ids.size(), concurrency, i -> {
             long s = System.currentTimeMillis();
             client.newWorkflowStub(Waiter.class, ids.get(i)).decide("approved");
+            signalled.add(System.currentTimeMillis() - s);
             String r = client.newUntypedWorkflowStub(ids.get(i)).getResult(2, TimeUnit.MINUTES, String.class);
             if (!"approved".equals(r)) {
                 throw new IllegalStateException(ids.get(i) + " returned " + r);
             }
             took.add(System.currentTimeMillis() - s);
         }, i -> { });
-        return String.format("%d in %.1f s, signal to result %s", ids.size(),
-                (System.currentTimeMillis() - t0) / 1000.0, stats(took));
+        return String.format("%d in %.1f s, signal call %s; signal to result %s", ids.size(),
+                (System.currentTimeMillis() - t0) / 1000.0, stats(signalled), stats(took));
     }
 
     // How long after its due time a probe's timer fired, from the history's own event times.
