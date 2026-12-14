@@ -77,6 +77,22 @@ public final class Benchmark {
         }
     }
 
+    private static long stateTransitions(String db, Path dir, String queue) throws java.sql.SQLException {
+        String sql = "SELECT SUM(db_version) FROM wf_executions WHERE task_queue = ?";
+        try (java.sql.Connection c = db.equals("postgres")
+                ? java.sql.DriverManager.getConnection(
+                        System.getenv().getOrDefault("SWR_PG_URL", "jdbc:postgresql://localhost:25432/swr"),
+                        System.getenv().getOrDefault("SWR_PG_USER", "swr"),
+                        System.getenv().getOrDefault("SWR_PG_PASSWORD", "swr-test"))
+                : java.sql.DriverManager.getConnection("jdbc:sqlite:" + dir.resolve("bench.db"));
+             java.sql.PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, queue);
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0;
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         String db = args.length > 0 ? args[0] : "sqlite";
         int workflows = args.length > 1 ? Integer.parseInt(args[1]) : 200;
@@ -142,6 +158,10 @@ public final class Benchmark {
             System.out.printf("starts: %.0f/s (%.2fs)%n", workflows / startSeconds, startSeconds);
             System.out.printf("completed in %.2fs: %.1f workflows/s, %.0f activities/s, ~%.0f workflow tasks/s%n",
                     seconds, workflows / seconds, workflows * activities / seconds, workflowTasks / seconds);
+            // db_version starts at 1 and rises on every execution update, as Temporal counts state transitions.
+            long transitions = stateTransitions(db, dir, queue);
+            System.out.printf("state transitions: %d (%.1f per workflow), %.0f/s%n", transitions,
+                    (double) transitions / workflows, transitions / seconds);
         } finally {
             pods.forEach(SdkHarness::close);
             started.forEach(Engine::close);
